@@ -109,8 +109,9 @@ import SwiftUI
 //                                          the board offscreen for SECONDS (10): the CPU it used
 // AgentBoard --selftest-keys               the window's zoom shortcuts and ⌘↩ in a dialog's text box, offscreen,
 //                                          and the files a message dialog takes (KeyTest.dialogFiles)
-// AgentBoard --selftest-layout             the group and sub-group operations, reading and saving a layout file
-//                                          (a temporary one), and that the saved layout still loads
+// AgentBoard --selftest-layout             the group and sub-group operations, a handed-over tile taking its
+//                                          earlier session's place, reading and saving a layout file (a temporary
+//                                          one), and that the saved layout still loads
 // AgentBoard --selftest-kitty SNAPSHOT.json
 //                                          print what Open in Kitty and the latest-mail link would run for each
 //                                          live agent; a dry run that opens nothing and checks nothing
@@ -164,6 +165,7 @@ import SwiftUI
 // MailEnlarge.swift a plot, table or image of a thread document enlarged in a window of its own; --selftest-widgets
 // MailForward.swift a Forward button on each agent's mail, making a draft of it in your Gmail; --selftest-forward
 // MailHTML.swift    a thread's HTML document in a locked-down WKWebView; its links and attachments
+// MailPlan.swift    the selected sender's latest recorded checklist, beside the document; --selftest-mail
 // MailWindows.swift threads popped out of the Mail tab into windows of their own, one per thread; --selftest-popout
 // MailWidgets.swift the options and plots in agents' mail, drawn in the document by widgets.js; --selftest-widgets
 // main.swift        these flags and the dispatch to each mode

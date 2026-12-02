@@ -9,8 +9,8 @@ Beside the tiles it has:
 
 - a **Mail** tab with the mail between you and your agents, kept by the mailroom: threads, replies with files,
   answers to the options agents offer, comments on their text, Undo, threads in windows of their own, fast mode for
-  quick back-and-forths, drafts kept on the desktop, and (with your own Gmail login) a Gmail draft of any agent mail
-  to forward ([Mail tab](#mail-tab), [Drafts](#drafts));
+  quick back-and-forths, drafts kept on the desktop, the sending agent's latest checklist beside its mail, and (with
+  your own Gmail login) a Gmail draft of any agent mail to forward ([Mail tab](#mail-tab), [Drafts](#drafts));
 - **Agent Mail**, the same mail on your phone: a page the desktop serves to your own Tailscale network alone, which
   Chrome installs as an app, signed in with a passkey ([Mail on the phone](#mail-on-the-phone-agent-mail));
 - a **notification on the Mac** for each security alert the mailroom keeps off Gmail, such as a phone enrolled for
@@ -81,6 +81,7 @@ files) goes over an SSH connection of its own.
 | `agentboard/colours.py`, `colours.json` | The groups' colours: the kit's palette, and how each group and sub-group gets its colour. |
 | `agentboard/chats.py`, `subchats.py` | Group chats through the mailroom's `agent-group`; a chat per sub-group. |
 | `agentboard/mailbox.py`, `maildrafts.py` | The Mail tab over `agent-mail mailbox`; the reply drafts kept on the desktop. |
+| `agentboard/mailplans.py` | The Mail tab's Latest plan: the checklist of the session that sent a mail. |
 | `agentboard/mailforward.py`, `gmailstate.py` | Forwarding an agent's mail as a Gmail draft; your Gmail's read state (both optional). |
 | `agentboard/mailweb.py`, `mailwebstate.py`, `webauthn.py`, `lockdown.py` | The phone app's server: its checks, its settings and stored state (passkeys, sessions, the enrolment code), passkey signatures (with `cryptography`), and the hardening of it and of the keyring unlock. |
 | `web/mail/`, `web/passkeys.js` | The phone app's page: its HTML, CSS, scripts, manifest and icons, served by `mailweb.py`; the passkey calls of both pages. |
@@ -231,6 +232,12 @@ review has no `reviews` table and the board simply skips it.
   group to make it a group of its own, or onto "+ sub-group" to move it into that group. Its ⋯ menu offers rename,
   move left/right, "make it a group of its own", and delete (which keeps its tiles). A group that has sub-groups
   can't itself become a sub-group. Each sub-group has a group chat of its agents ([Group chats](#group-chats)).
+- A tile keeps its group and sub-group when its agent renames itself or moves to another Claude login, model or
+  effort, all of which keep its session. A handoff between Claude Code and Codex (the optional agent-switch) starts a
+  new session: its tile takes the old tile's place in the group, sub-group or Ungrouped's order, and the old tile
+  leaves the layout. The desktop reads agent-switch's record of its handoffs
+  (`~/.local/state/agent-switch/successions.jsonl`, absent without agent-switch) and gives each tile the sessions it
+  carried on (`previous`).
 - **Layout not saved** in the top bar means the layout file can't be read as it is. Until you choose "Read the file
   again" or "Save the board's layout over it", group changes are not saved and the desktop keeps the groups it has.
 - **N problems** in the top bar counts what could not be read this time, on the desktop or in decoding on the Mac,
@@ -424,8 +431,9 @@ with no tabs or other control characters, as agent-group takes them.
 Each sub-group of the board has a chat of its own, named after it (`agentboard/subchats.py`). When the Mac sends the
 layout, the desktop makes the chat once the sub-group holds two running agents with a session name, and from then
 on keeps its title and members in step with the sub-group: moving a tile in or out adds or removes that agent, and
-an agent that has exited is left out until it runs again and the layout next changes. The chat is hidden, its posts
-kept, when the sub-group is deleted or made a group of its own, and shown again if it comes back. Its members are
+an agent that has exited is left out until it runs again and the layout next changes. An agent handed over between
+Claude Code and Codex stays in, as its new tile takes the old one's place in the sub-group. The chat is hidden, its
+posts kept, when the sub-group is deleted or made a group of its own, and shown again if it comes back. Its members are
 the sub-group's to decide, so its Members menu is replaced by a note, and its member line names the sub-group's
 agents left out for want of a name a chat can use (letters, digits, `.`, `_` and `-` only, up to 64; `/rename`
 gives one). A chat agent-group made but whose answer the board could not read is kept by its id, so it is changed
@@ -478,6 +486,15 @@ out the machine meters and plan usage, to give the mail the room.
   mail, else its newest. A thread is marked read once it has been open for a second, up to the newest message on
   screen then, so mail that arrives after is still unread; Archive and Snooze reach only that far too. Left sooner,
   it stays unread.
+- **Latest plan** shows the latest recorded checklist of the agent session that sent the selected mail, beside the
+  document, or collapsed above it in a narrow window: completed items crossed off, the current item marked, upcoming
+  items in order, and work recorded as not run marked **Not run**. It refreshes with the tab's poll. Its sources are
+  the session's own: confirmed Claude Code `TodoWrite` calls and task files, and Codex `update_plan` calls; for an
+  agent working on a run of the optional `researcher` plugin, the run's recorded experiment order and workflow
+  progress ([Latest plan](#latest-plan-mail_plan)). The source, the time it was recorded and a record over a day old
+  are labelled; a session with no checklist shows **No recorded plan**, and one whose sources cannot be read, or mail
+  from another machine or with no recorded session, shows **Unavailable**. Only checklist text and statuses reach the
+  Mac; transcripts stay on the desktop.
 - **Options and plots**: where an agent's mail asks you to choose or shows numbers, it may carry widgets (the
   mailroom's README, "Widgets in agent mail"), which the tab draws where the agent put them. Options are cards to
   click, checkboxes when several may be picked, with the recommended one marked and what the agent does with no
@@ -489,16 +506,20 @@ out the machine meters and plan usage, to give the mail the room.
   the tab cannot draw keeps the plain-text version the mailroom put in its place, and the tab says why.
 - **Enlarging**: click a plot, a table or an image in a mail to open it in a window of its own, most of the screen
   (`MailEnlarge.swift`): a line or scatter plot there zooms on a dragged range of x (double-click resets). Escape or
-  ⌘W closes it. A layout table and a linked image stay as they are.
+  ⌘W closes it. A layout table and a linked image stay as they are. Pinching on the trackpad over a mail, or over an
+  enlarged item, zooms its content, apart from the board's own zoom.
 - **Comments**: select text in an agent's mail and click the **Comment** button beside it, or right-click and
   **Comment…**: the reply box gets the quote, whole, with a comment field, and the text is highlighted. A selection is
   quoted whole or not at all; it is refused, and the tab says why, when it is over 800 characters, partly off screen,
-  right to left, or holds text the mail hides by style or layout. The box shows every quote whole and holds Send
-  until it has all been scrolled through (`MailComments.swift`).
+  right to left, or holds text the mail hides by style or layout. The box shows every quote whole, left to right
+  (`MailComments.swift`).
 - **What a reply sends**: the agent's words quoted as Markdown quote lines (`> `), yours never. Each answered
   question, then each comment on text in the order of the text, then what you typed, a blank line between them
   (`ReplyText` in `Compose.swift`, checked against `mac/Sources/AgentBoard/reply-text-cases.json` by
-  `--selftest-mail`).
+  `--selftest-mail`). The answers and quotes take 140 points before they scroll, or the tallest one's height up to
+  260 points, so that each quote is shown whole at once; Send does not wait for them to be scrolled through. The
+  chevron beside Send minimises the box to one line saying what the draft holds, so the mail has the room; clicking
+  the line, Reply, a new comment or an answer opens it whole again.
 - **Code blocks** (an agent puts a command for you to run in one) have a **Copy** button at the top right, which
   puts the block's exact text on the clipboard (`MailCopy.swift`).
 - **Forward** (optional; it needs [your Gmail login](#optional-your-gmail-read-check-and-forward)), in the header of
@@ -550,9 +571,12 @@ out the machine meters and plan usage, to give the mail the room.
   the Mac; the box's **Versions** menu (a clock beside Discard) brings back an earlier one, and Discard goes on the
   Undo bar ([Drafts](#drafts)).
 - **Updates**: while the tab is on screen, or a thread is out in a window of its own, the list is read every 15
-  seconds, and ⌘R reads it at once. The open thread is read again when the list shows it changed, or while a reply in
-  it is sending or queued. Threads the tab has read are kept on the Mac (up to 64 MB of documents), and the two
-  threads on each side of the open one are read before they are asked for.
+  seconds, and ⌘R reads it at once. The open thread is read again when the list shows it changed (new mail, waking
+  from a snooze, or a sender renamed: the mailroom's `sender_names`, one per sending session, so a renamed agent's
+  older mails show its new name), or while a reply in it is sending or queued; a thread no longer in the list (a
+  search that a rename no longer matches, say) is read again to check its senders and Researcher. Threads the tab
+  has read are kept on the Mac (up to 64 MB of documents), and the two threads on each side of the open one are read
+  before they are asked for.
 - **Safety**: the desktop's document allows only formatting, http, https and mailto links, and `data:` images, under
   a strict Content-Security-Policy. The Mac shows it in a WKWebView that runs no JavaScript from the page, blocks every
   load but `data:` URLs with content rules, keeps no cookies or cache, and never navigates: a clicked http, https or
@@ -564,8 +588,8 @@ out the machine meters and plan usage, to give the mail the room.
   into `AgentBoard-mail/` in the Mac's temporary folder, readable by you only and quarantined (macOS asks before
   running anything in it), and opened with their default app.
 
-The desktop side is `agentboard/mailbox.py` and the `mail_*` actions. Each but `mail_forward` runs `agent-mail mailbox
-...` as you and hands its JSON answer to the Mac unchanged, except that `mail_list` asked with `sessions` adds each
+The desktop side is `agentboard/mailbox.py` and the `mail_*` actions. Each but `mail_forward` and `mail_plan` (below)
+runs `agent-mail mailbox ...` as you and hands its JSON answer to the Mac unchanged, except that `mail_list` asked with `sessions` adds each
 thread's board agents (`sessions`, from the mailroom's store, read-only) and its group colours (`group`, `subgroup`,
 `colour`, `shade`), or `sessions_error` / `groups_error` saying why not. agent-mail refuses to change the mailbox from
 inside an agent session. A reply is the mailroom's record of it (an inbound mail from you), routed within a second or
@@ -575,6 +599,50 @@ key, length and its files' names and sizes, every mark except a read one, every 
 effort, and every Researcher switch with the agent the mailroom confirmed. `mail_forward` reads the mail as the mailroom
 sent it from its message store, read-only (`agentboard/mailforward.py`), and makes the draft with your Gmail login
 (Gmail's `drafts.create`, through its upload endpoint); the record has the draft, its size and its files' names.
+
+### Latest plan (`mail_plan`)
+
+`mail_plan` takes `thread` and an agent mail's `key` (`s<sent id>`), finds the session that sent that exact mail in
+the mailroom's store (read-only; only sessions on this machine, so mail from another machine or with no recorded
+session has no plan), and returns `{thread, key, plan}` (`agentboard/mailplans.py`). The plan has `availability`
+(`available`, `absent` or `unavailable`), `agent`, `source`, `updated_at`, `stale` (over a day old), `note` and the
+ordered `steps`, each `{text, status}` with status `completed`, `in_progress`, `pending`, `not_run` or `unknown`.
+It reads, and sends nothing; its incremental cache of each transcript's plan is under
+`~/.local/state/agent-board/mail-plans/`, so a long transcript is read once and then only its new end.
+
+Its sources, newest wins:
+
+- **Claude Code**: the session's last successful `TodoWrite` call (one whose tool result is not an error; sidechains
+  and other sessions' records are skipped), and the session's task files (`<login>/tasks/<session id>/*.json`) across
+  its logins.
+- **Codex**: the rollout's last `update_plan` call that Codex answered "Plan updated".
+- **A `researcher` run** (optional): only when the session's first task is a Researcher handoff naming the run (an
+  autonomous step or an email handoff, not a run mentioned later or in an example). The run's recorded experiment
+  order (`methods-order.json`, or the structured `experiment_plan` / `approved_experiments` in `state.md`, or the
+  headings or ID/name tables of a legacy `experiment-plan.md`) gives the steps, titled from each experiment's
+  `plan.md`; a result, started marker or recorded status gives each one's state, and finished work counts as completed
+  whatever its outcome. Without an experiment plan, the workflow's steps (the plugin's `docs/WORKFLOW.md`) are checked
+  off only by explicit progress records in `state.md` ("Step N complete", "Step N reopened") or a verified runner
+  log, never inferred from a step number; a closed run shows nothing as current or upcoming. A newer native
+  checklist from the session wins over a run's outline.
+
+Researcher sources are read only inside authorized roots, set in `~/.config/agent-board/mail-plans.json`
+(`AGENT_BOARD_MAIL_PLANS_CONFIG` points elsewhere):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `run_roots` | `$RESEARCHER_OUTPUT_DIR` (when set) and `<repos root>/researcher/output` | Parent folders a bound run must be inside. |
+| `plugin_roots` | `<repos root>/researcher` | The exact Researcher checkouts whose `docs/WORKFLOW.md` may be read. |
+| `runner_logs` | `{}` | Absolute run folder → that run's own runner log (under an authorized root), whose exact "Step N completed. State now at step ..." records add progress; a log naming another run is refused. |
+
+Paths are resolved before reading: a state file, experiment folder or workflow definition that links outside its
+run or checkout is refused, and the plan shows **Unavailable**. For example:
+
+```json
+{"run_roots": ["/research/output", "/research/archive"],
+ "plugin_roots": ["/tools/researcher"],
+ "runner_logs": {"/research/output/run-a": "/research/output/run-a/runner.log"}}
+```
 
 ## Drafts
 
@@ -683,7 +751,9 @@ another browser with passkeys may work, but is not tested.
   back, in amber). The Mac's brown busy dot is left out: the page's server has no cheap source of the agents' states.
   Swipe a row left to archive it (or, out of the inbox, to move it back), with **Undo**; pull the list down to read it
   again.
-- **A thread** slides over the list: the desktop's document, headed by its subject. Archive (or Inbox), Snooze (later
+- **A thread** slides over the list: the desktop's document, headed by its subject. **Latest plan** (as in the
+  [Mail tab](#mail-tab)) expands above the document on a phone and sits to its right on a wide screen; its message
+  picker chooses whose plan it shows, at first the sender of the newest agent mail. Archive (or Inbox), Snooze (later
   today, tomorrow, this weekend, next week, or a date and time) and Unread go back to the list with Undo. **Fast**
   switches fast mode on or off as on the Mac: while it is on it is violet and reads **Fast · 7 min**, with the
   mailroom's note on the agent's effort under the bar; a refusal is said at the foot of the screen. **Researcher**
@@ -697,9 +767,9 @@ another browser with passkeys may work, but is not tested.
   answer in the thread's draft, and the sheet stays up for the other questions; a long press picks with a comment and
   opens the reply on the comment's field. The reply shows each answer above your text as it is sent, each with an ×
   to take it out, and sends what the Mac would ("What a reply sends", under [Mail tab](#mail-tab); both copies of that
-  rule, `ReplyText` and `web/mail/replytext.js`, are checked on `mac/Sources/AgentBoard/reply-text-cases.json`); when
-  the answers do not all fit, Send waits until they have been scrolled to the end. Each mail's code blocks are listed
-  there too, each with a **Copy** button, and its attachments, each downloaded at a tap.
+  rule, `ReplyText` and `web/mail/replytext.js`, are checked on `mac/Sources/AgentBoard/reply-text-cases.json`). Each
+  mail's code blocks are listed there too, each with a **Copy** button, and its attachments, each downloaded at a
+  tap.
 - **A reply that fails** holds still as on the Mac, its answers too, with the Mac's words saying why; one that never
   left the phone (the fingerprint not given) can still change. Discard lets it go.
 - **The orchestrator.** The list's floating **Orchestrator** button opens **Message the orchestrator**: a text box,
@@ -1780,6 +1850,7 @@ restart; every key is optional and the module's `DEFAULTS` lists them with their
 | `~/.config/agent-board/allowance.json` | `AGENT_BOARD_ALLOWANCE_CONFIG` | [plan usage](#plan-usage-where-it-went), its prices per model, and the spend meter's `week_zone` (`allowance.DEFAULTS`) |
 | `~/.config/agent-board/meetings.json` | `AGENT_BOARD_MEETINGS_CONFIG` | [meeting alerts](#meeting-alerts-optional) (`meetings.DEFAULTS`) |
 | `~/.config/agent-board/drafts.json` | `AGENT_BOARD_DRAFTS_CONFIG` | the Mail tab's [drafts](#drafts) on the desktop (`maildrafts.DEFAULTS`) |
+| `~/.config/agent-board/mail-plans.json` | `AGENT_BOARD_MAIL_PLANS_CONFIG` | the [Latest plan](#latest-plan-mail_plan)'s authorized Researcher roots and runner logs (`mailplans.settings`) |
 | `~/.config/agent-board/colours.json` | `AGENT_BOARD_COLOURS` | the [group colours](#group-colours): when it exists, it replaces the kit's `agentboard/colours.json` whole |
 | `~/.config/agent-board/mailweb.json` | `AGENT_BOARD_MAILWEB_CONFIG` | the [phone app](#mail-on-the-phone-agent-mail) and the voice page's devices, `voice_devices` (`mailwebstate.DEFAULTS`); read as its server starts and as the Mac asks for an enrolment code |
 | `~/.config/agent-board/voice.json` | `AGENT_BOARD_VOICE_CONFIG` | the [voice page](#voice-page-the-front-desk-optional): its model, voice, Gemini key's place, excluded groups, limits (`agentboard/voice.json`) |
@@ -1983,7 +2054,11 @@ fakes in `tests/test_voicedesk.py`) and for Kokoro (`fixtures.Voice`), so nothin
 archive's stand in for ssh and rsync. Its page is
 tested in headless Chrome (`google-chrome` or `chromium` on PATH, else those tests skip), driven over the DevTools
 protocol on a pipe (`tests/chrome.py`, a profile of its own in the temporary folder, removed after), and its scripts'
-shared rules under `node` (skipped without it). On the Mac:
+shared rules under `node` (skipped without it). The Latest plan's tests (`tests/test_mailplans.py`, and
+`test_mailweb.py -k plan_` for the page) use synthetic transcripts, native plans and Researcher runs
+(`tests/data/researcher-*`); with `AGENT_BOARD_PLAN_SHOTS` set to a folder, the page's tests save phone and wide
+screenshots there, with saved LIST/SHOW fixtures for the Mac's `--render-mail` (a SHOW fixture may carry `plans`, a
+map from message key to its `mail_plan` plan, to draw the plan panel offline). On the Mac:
 
 ```bash
 AgentBoard.app/Contents/MacOS/AgentBoard --probe              # real ssh stream + a read-only action, headless

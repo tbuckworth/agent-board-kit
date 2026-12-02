@@ -16,15 +16,19 @@ address); not the mail of anyone else. A message's key is "s<sent.id>" or "i<inb
 ("read up to agent mail 123"), so a mark never races a mail that arrives while the tab shows the thread."""
 import base64
 import binascii
+import functools
+import hashlib
 import json
 import re
 import sqlite3
+import sys
+import time
 from email.message import EmailMessage
 from email.utils import formataddr, getaddresses
 from typing import NamedTuple, Optional
 
 from . import (compose, config, fastmode, gmail, mailroom, mailview, messages, outbound, piped, replyfiles,
-               researcher_payload, researchermode, routing)
+               registry, remote, researcher_payload, researchermode, routing)
 from .outbound import MailError, session_label
 from .store import Store
 
@@ -78,25 +82,87 @@ def sender_label(row, host_id):
         return "mailroom"
     if row["cli"] is None:
         return "unknown session [#%s]" % row["tag"]
-    return session_label(dict(row), host_id)
+    return session_label({k: row[k] for k in ("cli", "session_name", "session_id", "origin_host")}, host_id)
+
+
+def refresh_sender_names(st: Store, cfg: dict, rows: list) -> dict[tuple[str, str, str], str]:
+    """Resolve native names once per origin host, by identity, and remember them for later reads after exit.
+    Offline/unconfigured peers retain their last known names, with a diagnostic on stderr. Reads local CLI metadata
+    and configured peers over SSH; writes observed names and remote refresh leases to the store. An older
+    peer lacking the operation also retains cached names; other metadata/protocol errors propagate. System/group
+    senders are not native sessions."""
+    by_host = {}
+    for r in rows:
+        if r["cli"] in config.CLIS:
+            by_host.setdefault(r["origin_host"], set()).add((r["cli"], r["session_id"]))
+    names = {}
+    for host, identities in by_host.items():
+        if host == cfg["host_id"]:
+            found = registry.session_names(identities)
+            st.update_session_names({(host, cli, sid): name for (cli, sid), name in found.items() if name})
+        else:
+            found = remote_sender_names(st, cfg, host, identities)
+        names.update({(host, cli, sid): name for (cli, sid), name in found.items() if name})
+    return names
+
+
+def remote_sender_names(st: Store, cfg: dict, host: str, identities: set[tuple[str, str]]) -> dict:
+    """Read a peer's names with a bounded SSH wait and a persisted refresh lease shared by CLI processes. Fresh
+    leases use the store's last observed names. Offline/older peers get the configured retry interval; unexpected
+    errors propagate and release the lease so a later read does not mask the failure."""
+    settings = outbound.mailbox_settings(cfg)
+    timeout = min(settings["remote_names_timeout"], cfg["remote_timeout"])
+    interval = settings["remote_names_seconds"]
+    fingerprint = hashlib.sha256(json.dumps([sorted(identities), cfg["remote_hosts"].get(host),
+                                             cfg["remote_command"], timeout, interval,
+                                             settings["remote_names_retry_seconds"]]).encode()).hexdigest()
+    key = "sender-names:" + host
+    token = st.claim_refresh(key, fingerprint, time.time(), max(interval, timeout))
+    if token is None:
+        return {}
+    try:
+        found = remote.session_names(cfg, host, identities, timeout)
+    except Exception as e:
+        if not (isinstance(e, remote.RemoteError) and remote.is_away(e)):
+            st.finish_name_refresh(key, token, time.time(), names={})
+            raise
+        interval = settings["remote_names_retry_seconds"]
+        print("Mail sender names: %s; retaining last known names" % e, file=sys.stderr)
+        found = {}
+    accepted = st.finish_name_refresh(key, token, time.time() + interval,
+                                      names={(host, cli, sid): name for (cli, sid), name in found.items() if name})
+    if not accepted:
+        print("Mail sender names: discarded superseded refresh from %s" % host, file=sys.stderr)
+    return found if accepted else {}
 
 
 def to_owner(row, owners):
     """Whether sent row row went to or cc one of owners (lower-case addresses)."""
-    return any(addr.lower() in owners for _name, addr in getaddresses([row["to_addr"] or "", row["cc_addr"] or ""]))
+    return any(addr in owners for addr in recipient_addresses(row["to_addr"] or "", row["cc_addr"] or ""))
 
 
-def threads(st, cfg):
-    """{thread id: [Message, ...] oldest first} of every thread in the mailbox. Reads the store."""
+@functools.lru_cache(maxsize=512)
+def recipient_addresses(to_addr: str, cc_addr: str) -> frozenset[str]:
+    """Parsed lower-case addresses from To/Cc. Mailbox rows reuse headers, so retain a bounded parsed-header cache
+    within a CLI process; the owner's addresses remain the caller's choice."""
+    return frozenset(addr.lower() for _name, addr in getaddresses([to_addr, cc_addr]))
+
+
+def threads(st, cfg, *, current_names: bool):
+    """{thread id: [Message, ...] oldest first} of every thread in the mailbox. Reads the store. current_names also
+    refreshes native sender labels (refresh_sender_names); counts/routing operations leave them as stored."""
     owners = set(cfg["allowlist"])
     sent = st.mailbox_sent()
     mine = st.inbound_from(sorted(owners)) if owners else []
     wanted = {r["thread_id"] for r in sent if to_owner(r, owners)} | {r["thread_id"] for r in mine}
+    sent = [dict(r) for r in sent if r["thread_id"] in wanted]
+    names = refresh_sender_names(st, cfg, sent) if current_names else {}
     out = {}
     for r in sent:
-        if r["thread_id"] in wanted:
-            out.setdefault(r["thread_id"], []).append(
-                Message("s%d" % r["id"], False, sender_label(r, cfg["host_id"]), r["sent_at"], r))
+        identity = (r["origin_host"], r["cli"], r["session_id"])
+        r["session_name"] = names.get(identity, r["session_name"])
+        out.setdefault(r["thread_id"], []).append(
+            Message("s%d" % r["id"], False, sender_label(r, cfg["host_id"]), r["sent_at"], r))
     for r in mine:
         out.setdefault(r["thread_id"], []).append(Message("i%d" % r["id"], True, cfg["owner_name"], r["received_at"], r))
     for msgs in out.values():
@@ -162,6 +228,8 @@ def items(st, cfg, all_threads, by_thread, ids):
     out = []
     for t in ids:
         msgs, s = all_threads[t], by_thread[t]
+        # A reply tag identifies one sender across hosts and CLIs; the empty tag is unrouted mailroom mail.
+        sender_names = list({m.row["tag"]: m.sender for m in msgs if not m.mine}.values())
         owner = researcher_owner(st, cfg, t, msgs)
         mode = modes.get(owner["tag"]) if owner else None
         delivery = None
@@ -171,7 +239,7 @@ def items(st, cfg, all_threads, by_thread, ids):
             if delivery == "unavailable" and (mode["detail"] or "").startswith(researcher_payload.FAILURE_PREFIX):
                 delivery_detail = mode["detail"]
         out.append({"id": t, "subject": routing.bare_subject(msgs[0].row["subject"] or ""),
-                    "agents": list(dict.fromkeys(m.sender for m in msgs if not m.mine)),
+                    "agents": list(dict.fromkeys(sender_names)), "sender_names": sender_names,
                     "snippet": snippet(newest[msgs[-1].key] or ""), "last": s.last, "count": len(msgs),
                     "unread": s.unread, "box": s.box, "snooze_until": s.snooze_until, "newest": s.newest,
                     "attachments": any(bool(m.row["eml"] if m.mine else m.row["attachments"]) for m in msgs),
@@ -205,7 +273,7 @@ def list_threads(st, cfg, box, query, limit, now):
         raise MailError("--box is one of %s or all" % ", ".join(BOXES), 1)
     if not 1 <= limit <= LIST_LIMIT_MAX:
         raise MailError("--limit is 1 to %d" % LIST_LIMIT_MAX, 1)
-    all_threads = threads(st, cfg)
+    all_threads = threads(st, cfg, current_names=True)
     by_thread = states(all_threads, st.mailbox_flags(), now)
     ids = [t for t in all_threads if box == "all" or by_thread[t].box == box]
     if query is not None:
@@ -243,7 +311,7 @@ def mark(st, cfg, thread_ids, op, upto, until, now):
         raise MailError("--upto %d is not the id of agent mail" % upto, 1)
     if until is not None and until <= now:
         raise MailError("--until is in the past", 1)
-    all_threads = threads(st, cfg)
+    all_threads = threads(st, cfg, current_names=True)
     wanted = list(dict.fromkeys(thread_ids))
     unknown = [t for t in wanted if t not in all_threads]
     if unknown:
@@ -283,7 +351,7 @@ def sync(st, cfg, gmail_state, now):
             if norm_id(m):
                 given.setdefault((k, norm_id(m)), []).append(m)
     inbox, unread = ({n for (k, n) in given if k == which} for which in ("inbox", "unread"))
-    all_threads = threads(st, cfg)
+    all_threads = threads(st, cfg, current_names=False)
     flags = st.mailbox_flags()
     done = dict.fromkeys(("archived", "read"), 0)
     to_gmail = {"archive": set(), "read": set()}
@@ -326,7 +394,7 @@ def show(st, cfg, thread_id, now):
     it in the agents account's Gmail. Each agent message lists the widgets it kept ({"id": KEY-N, "kind", "spec"};
     agentmail/widgets.py), whose places the page marks <div class="widget" data-widget=ID>. Marks nothing read.
     Raises ValueError for a stored message that is damaged."""
-    all_threads = threads(st, cfg)
+    all_threads = threads(st, cfg, current_names=True)
     if thread_id not in all_threads:
         raise MailError("thread %s is not in the mailbox" % thread_id, 4)
     msgs = all_threads[thread_id]
@@ -480,7 +548,7 @@ def answer(st, cfg, thread_id, key, text, files):
         owner = config.owner_address(cfg)     # first: with none, no thread is in the mailbox (threads)
         if not owner:
             raise MailError("config has no owner address (owner_email or allowlist)", 1)
-        if thread_id not in threads(st, cfg):
+        if thread_id not in threads(st, cfg, current_names=False):
             raise MailError("thread %s is not in the mailbox" % thread_id, 4)
         answered, session, rule = owner_session(st, cfg, thread_id)
         text = text.strip()
@@ -514,7 +582,7 @@ def fast(ctx, thread_id, on, now):
     when the thread is not in the mailbox (exit code 4), and, to switch it on, when it holds no agent mail or no single
     agent gets the owner's replies there: the orchestrator's, or a group's."""
     st, cfg = ctx.st, ctx.cfg
-    all_threads = threads(st, cfg)
+    all_threads = threads(st, cfg, current_names=True)
     if thread_id not in all_threads:
         raise MailError("thread %s is not in the mailbox" % thread_id, 4)
     if on:
@@ -537,7 +605,7 @@ def researcher(st: Store, cfg: dict, thread_id: str, on: bool, now: float, *, ex
     if not isinstance(expected_tag, str) or not re.fullmatch(routing.TAG_RE, expected_tag):
         raise MailError("--expect-tag must be a mail routing tag", 2)
     with st.transaction():
-        all_threads = threads(st, cfg)
+        all_threads = threads(st, cfg, current_names=True)
         if thread_id not in all_threads:
             raise MailError("thread %s is not in the mailbox" % thread_id, 4)
         owner = researcher_owner(st, cfg, thread_id, all_threads[thread_id])
@@ -552,7 +620,7 @@ def researcher(st: Store, cfg: dict, thread_id: str, on: bool, now: float, *, ex
 def summary(st, cfg, now):
     """`mailbox summary`: the inbox and unread counts, and the Message-IDs of the agent mail to an owner address from
     the last SUMMARY_READ_DAYS days that the tab counts as read."""
-    all_threads = threads(st, cfg)
+    all_threads = threads(st, cfg, current_names=False)
     by_thread = states(all_threads, st.mailbox_flags(), now)
     owners, since = set(cfg["allowlist"]), now - SUMMARY_READ_DAYS * 86400
     read = [m.row["message_id"] for t, msgs in all_threads.items() for m in msgs
@@ -565,7 +633,7 @@ def summary(st, cfg, now):
 def unread_kept(st, cfg, after_id, now):
     """(how many of the agent mails kept for the Mail tab alone, no Gmail id, after sent row after_id are unread in a
     thread in the inbox, the highest id of all those kept after it or None): what the nudge (alerts.nudge) tells of."""
-    all_threads = threads(st, cfg)
+    all_threads = threads(st, cfg, current_names=False)
     by_thread = states(all_threads, st.mailbox_flags(), now)
     kept = [(t, m) for t, msgs in all_threads.items() for m in msgs
             if not m.mine and m.row["gmail_id"] is None and m.row["id"] > after_id]

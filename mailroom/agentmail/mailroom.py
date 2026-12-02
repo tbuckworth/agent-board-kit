@@ -63,20 +63,18 @@ def claim(st, hdrs, thread_id, account):
 def thread_messages(svc, st, inb):
     """Inbound mail inb's thread as gmail.thread_messages gives it, (headers, text, time, Gmail id) oldest first, and
     inb moved last: routing.thread_context and orchestrator_context take the last message for the mail being handled.
-    The mail of the thread that only the store holds joins Gmail's: replies written in the Mail tab
-    (Store.local_replies), and agent mail kept for the tab alone (Store.kept_sent), with its headers and text read from
-    the message store and Gmail id None, as its sent row has. Gmail is asked only for a thread it holds mail of
-    (Store.thread_in_gmail), and never with Gmail off (svc gmail.OFF): the thread is then what the store holds of it.
-    Calls the Gmail API; reads the message store."""
+    The mail of the thread that only the store holds (Store.thread_mail) joins Gmail's: replies written in the Mail tab,
+    and agent mail kept for the tab alone, with its headers and text read from the message store and Gmail id None, as
+    its sent row has. Gmail is asked only for a thread it holds mail of (Store.thread_in_gmail), and never with Gmail
+    off (svc gmail.OFF): the thread is then what the store holds of it. Calls the Gmail API; reads the message store."""
     tid = inb["thread_id"]
+    through, kept, replies = st.thread_mail(tid, lambda t: [] if svc is gmail.OFF else gmail.thread_messages(svc, t))
     here = [({"from": formataddr((r["from_name"] or "", r["from_addr"])), "subject": r["subject"] or "",
-              "message-id": r["message_id"]}, r["body"] or "", r["received_at"], r["gmail_id"])
-            for r in st.local_replies(tid)]
-    for r in st.kept_sent(tid):
+              "message-id": r["message_id"]}, r["body"] or "", r["received_at"], r["gmail_id"]) for r in replies]
+    for r in kept:
         parsed = mailview.parse(messages.load(r["eml"]))
         here.append(({k.lower(): str(v) for k, v in parsed.headers.items()}, parsed.text, r["sent_at"], None))
-    in_gmail = svc is not gmail.OFF and st.thread_in_gmail(tid)
-    msgs = sorted((gmail.thread_messages(svc, tid) if in_gmail else []) + here, key=lambda m: m[2])
+    msgs = sorted(through + here, key=lambda m: m[2])
     return [m for m in msgs if m[3] != inb["gmail_id"]] + [m for m in msgs if m[3] == inb["gmail_id"]]
 
 

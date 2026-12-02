@@ -81,4 +81,4 @@ def post_reply(cfg, group_id, body, gmail_id):
     agent-group prints. Raises GroupError when it cannot be posted (an empty reply, say)."""
     return groupcmd.run(cfg, groups.member(cfg["host_id"], None), "post",
                         {"group": group_id, "text": body, "reply_to": None, "post_id": post_id(gmail_id), "topic": None,
-                         "new_topic": None})
+                         "new_topic": None}, None)

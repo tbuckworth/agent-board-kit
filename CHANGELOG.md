@@ -1,5 +1,38 @@
 # Changelog
 
+## 2026-12-02
+
+**The plan beside each mail** (board, Mac and phone). The Mail tab shows the latest checklist of the agent that sent
+the selected mail beside it on a wide window, and folded on a phone or a narrow window: done steps crossed off, the
+current one marked, the rest in order. It comes from the agent's own to-do list (Claude Code's `TodoWrite` and task
+files, Codex's `update_plan`), or, for an agent handed to the Researcher, from the run's experiment plan. It refreshes
+without new mail. Researcher runs are read only inside the folders `~/.config/agent-board/mail-plans.json` allows
+(by default `<repos root>/researcher/output` and `$RESEARCHER_OUTPUT_DIR`); [board README](board/README.md#latest-plan-mail_plan).
+
+**Renamed and handed-over agents keep their place** (mailroom, board). An agent that renames itself (`/rename`)
+shows under its new name throughout earlier mail, on the Mac and the phone, without sending again, and stays in its
+group chats under the new name, with its unread posts and alert settings. An agent switched between Claude Code and
+Codex (`agent-switch --to`) keeps its tile's place in its group and sub-group, and its sub-group chat: each handoff
+is recorded in `~/.local/state/agent-switch/successions.jsonl` (format in the mailroom README, "Switching an agent").
+
+**The reply box** (board, Mac and phone). A chevron beside Send folds the reply box to one line ("Reply: 1 answer,
+3 comments · ..."), so a mail with many comments stays readable; answers and quotes take less room before they
+scroll. Send no longer waits until they have been scrolled to their end.
+
+**Pinch to zoom** (board, Mac). The trackpad pinch magnifies a mail and an enlarged plot, table or image.
+
+**Failover after a mid-week reset** (mailroom). When a Claude login that ran out is reset early (a plan reset bought
+mid-week), agents moved off it come back as soon as a fresh reading shows room, instead of waiting for the window's
+original reset time.
+
+Updating:
+
+1. Check that no orchestrator run is in flight (`agent-orchestrate --runs`).
+2. `git pull && ./install.sh --start`, then `systemctl --user restart agent-mailroom` (and `agent-failover` if you
+   run it). No new `kit.env` keys; the agents' instructions and the orchestrator brief did not change.
+3. Rebuild and reinstall the board's Mac app (`cd board/mac && ./build-app.sh && ./install.sh`), then choose **New
+   build ready: relaunch**. The to-do apps did not change.
+
 ## 2026-11-27
 
 **No email needed** (mailroom, board, installer). The kit no longer needs a Gmail account or a Google Cloud

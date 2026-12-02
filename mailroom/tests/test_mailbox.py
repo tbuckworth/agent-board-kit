@@ -32,7 +32,7 @@ import pictures  # noqa: E402
 import homes  # noqa: E402
 from scripts import load_script  # noqa: E402
 from agentmail import (alerts, backup, cli, config, deliver, groupmail, mailbox, mailroom, mailview,  # noqa: E402
-                       messages, outbound, recovery, remote, replyfiles, review, routing, rpc, store)
+                       messages, outbound, recovery, registry, remote, replyfiles, review, routing, rpc, store)
 from agentmail.store import Store  # noqa: E402
 
 OWNER = CFG["allowlist"][0]
@@ -93,6 +93,14 @@ class Mailbox(Base):
         self.fake.get_metadata.side_effect = lambda svc, gid, names: {
             "payload": {"headers": [{"name": "Message-ID", "value": "<%s@mail.gmail.com>" % gid}]}}
         self.sess = self.st.session_for("claude", SID, "mailtab", origin_host=HOST)
+        self.remote_call = remote.call
+
+        # SSH is a network boundary. Tests without a peer fixture have no current remote names; SenderNames
+        # restores the real transport and supplies its own SSH peer when exercising name resolution remotely.
+        def without_peer(cfg, host, payload, timeout=None):
+            return [] if payload.get("op") == "session-names" else self.remote_call(cfg, host, payload, timeout)
+
+        homes.patch(self, remote, "call", without_peer)
 
     def send(self, svc, raw, thread_id=None):
         self.raws.append(raw)
@@ -142,6 +150,379 @@ class Mailbox(Base):
             except SystemExit as e:
                 code = e.code
         return code, out.getvalue(), err.getvalue()
+
+
+class SenderNames(Mailbox):
+    def setUp(self):
+        super().setUp()
+        homes.patch(self, remote, "call", self.remote_call)
+
+    def transcript(self, *rows):
+        path = self.homes.default / "projects" / "project" / (rows[0]["sessionId"] + ".jsonl")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
+        return path
+
+    def assert_sender(self, sent, label):
+        thread = sent["thread_id"]
+        self.assertEqual(self.listed()[thread]["agents"], [label])
+        self.assertIn(thread, self.listed(query=label))
+        shown = mailbox.show(self.st, CFG, thread, 2e9)
+        self.assertEqual(shown["messages"][0]["from"], label)
+        self.assertIn(label, shown["document"])
+
+    def test_native_rename_updates_old_mail_without_another_send_or_content_change(self):
+        for cli_name in ("claude", "codex"):
+            with self.subTest(cli=cli_name):
+                sess = self.st.session_for(cli_name, SID, "original", origin_host=HOST)
+                sent = self.agent_mail(sess=sess)
+                raw = messages.load(sent["eml"])
+                if cli_name == "claude":
+                    self.homes.claude(SID, name="renamed")
+                else:
+                    self.homes.codex(SID, name="renamed", live=False)
+                self.assert_sender(sent, "renamed (%s)" % cli_name)
+                self.assertEqual(dict(self.st.sent_row(sent["id"])), dict(sent))
+                self.assertEqual(messages.load(sent["eml"]), raw)
+                self.assertIn(b"original", raw)
+                matched, _ = routing.match(self.st, {"in-reply-to": sent["message_id"]}, None, CFG["account"])
+                self.assertEqual((matched["origin_host"], matched["cli"], matched["session_id"], matched["tag"]),
+                                 (HOST, cli_name, SID, sess["tag"]))
+
+    def test_reused_names_other_clis_and_other_hosts_keep_their_own_attribution(self):
+        old = self.agent_mail()
+        self.homes.claude(SID, name="new name")
+        self.homes.claude(MAC_SID, name="mailtab")  # the old name now belongs to someone else
+        replacement = self.agent_mail(sess=self.st.session_for("claude", MAC_SID, "replacement", origin_host=HOST))
+        same_id = self.agent_mail(sess=self.st.session_for("codex", SID, "codex name", origin_host=HOST))
+        other_host = self.agent_mail(sess=self.st.session_for("claude", SID, "remote name", origin_host="elsewhere"))
+        self.assert_sender(old, "new name (claude)")
+        self.assert_sender(replacement, "mailtab (claude)")
+        self.assert_sender(same_id, "codex name (codex)")
+        self.assert_sender(other_host, "remote name (claude@elsewhere)")
+
+    def test_missing_names_group_and_system_senders_remain_readable(self):
+        named = self.agent_mail()
+        unnamed = self.agent_mail(sess=self.st.session_for("codex", SID, origin_host=HOST))
+        self.homes.codex(SID, title="An automatic title is not a rename", live=False)
+        group = self.agent_mail(sess=self.st.session_for(routing.GROUP_CLI, SID, "Mail group", origin_host=HOST))
+        orchestrator = self.agent_mail(sess=self.st.session_for("orchestrator", SID, "runner", origin_host=HOST))
+        unrouted = self.agent_mail(sess=None)
+        self.assert_sender(named, "mailtab (claude)")
+        self.assert_sender(unnamed, SID[:8] + " (codex)")
+        self.assert_sender(group, "group Mail group")
+        self.assert_sender(orchestrator, "orchestrator")
+        self.assert_sender(unrouted, "mailroom")
+
+    def test_exited_claude_uses_persisted_native_rename_then_keeps_last_observed_name(self):
+        sent = self.agent_mail()
+        transcript = self.transcript(
+            {"type": "custom-title", "sessionId": SID, "customTitle": "first name"},
+            {"type": "agent-name", "sessionId": SID, "agentName": "last name"},
+            {"type": "user", "sessionId": SID, "message": {"content": "x" * 100000}},
+        )
+        self.assert_sender(sent, "last name (claude)")
+        transcript.unlink()
+        # Native metadata can be pruned after an exit. The mailbox keeps the name it already observed.
+        self.assert_sender(sent, "last name (claude)")
+
+    def test_codex_rename_index_covers_archived_threads_outside_the_recent_session_list(self):
+        sent = self.agent_mail(sess=self.st.session_for("codex", SID, "old name", origin_host=HOST))
+        self.homes.codex(SID, name="archived name", live=False)
+        with sqlite3.connect(self.homes.codex_home / "state_5.sqlite") as con:
+            con.execute("update threads set archived=1 where id=?", (SID,))
+        self.assert_sender(sent, "archived name (codex)")
+
+    def test_mail_from_before_the_message_store_uses_current_labels_too(self):
+        self.st.record_sent(self.sess["tag"], "legacy", "legacy-thread", "<legacy@test>", OWNER,
+                            routing.tag_subject("Legacy", self.sess["tag"]), cc_addr=None, body=None,
+                            eml=None, attachments=None)
+        self.homes.claude(SID, name="current name")
+        self.assert_sender(self.st.sent_row(self.st.max_sent_id()), "current name (claude)")
+
+    def test_many_messages_read_native_metadata_once_per_cli(self):
+        for _ in range(8):
+            self.agent_mail()
+        self.homes.claude(SID, name="renamed")
+        with mock.patch.object(registry, "claude_sessions", wraps=registry.claude_sessions) as read:
+            listed = self.listed()
+        self.assertTrue(all(t["agents"] == ["renamed (claude)"] for t in listed.values()))
+        read.assert_called_once()
+
+    def test_remote_native_names_are_batched_by_host_and_remembered_when_it_is_offline(self):
+        local = self.agent_mail()
+        self.homes.claude(SID, name="desktop name")
+        mac_claude = self.st.session_for("claude", SID, "old mac name", origin_host="mac")
+        mac_codex = self.st.session_for("codex", SID, "old codex name", origin_host="mac")
+        remote_mails = [self.agent_mail(sess=s) for s in (mac_claude, mac_codex, mac_claude)]
+        with self.homes.active():
+            peer = homes.Homes(self, cfg=MAC_FILE)
+            peer.claude(SID, name="Mac Claude")
+            peer.codex(SID, name="Mac Codex", live=False)
+            (peer.default / "sessions" / "damaged.json").write_text("{")
+        requests = []
+
+        # SSH is the network boundary. Execute the peer's real RPC and native metadata readers in its own homes.
+        def ssh(_cmd, **kwargs):
+            requests.append(json.loads(kwargs["input"]))
+            with peer.active(), contextlib.redirect_stderr(io.StringIO()) as peer_err:
+                response = rpc.serve(outbound.Context(dict(config.DEFAULTS, **MAC_FILE)), kwargs["input"])
+            return mock.Mock(returncode=0, stdout=response, stderr=peer_err.getvalue())
+
+        with mock.patch.object(remote.subprocess, "run", side_effect=ssh), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            listed = self.listed()
+            self.assertEqual(len(requests), 1)
+            self.assertEqual(requests[0]["op"], "session-names")
+            self.assertEqual(len(requests[0]["sessions"]), 2)
+            self.assertEqual(listed[local["thread_id"]]["agents"], ["desktop name (claude)"])
+            for sent, label in zip(remote_mails, ("Mac Claude (claude@mac)", "Mac Codex (codex@mac)",
+                                                 "Mac Claude (claude@mac)")):
+                self.assert_sender(sent, label)
+        self.assertIn("damaged.json", err.getvalue())
+        self.assertIn("skipped", err.getvalue())
+        with mock.patch.object(time, "time", return_value=time.time() + 6), \
+                mock.patch.object(remote.subprocess, "run", side_effect=subprocess.TimeoutExpired("ssh", 1)), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assert_sender(remote_mails[0], "Mac Claude (claude@mac)")
+        self.assertIn("retaining last known names", err.getvalue())
+        self.assertEqual(self.st.session_by_tag(mac_codex["tag"])["origin_host"], "mac")
+
+    def test_old_peer_reports_unavailable_names_without_using_local_names(self):
+        sent = self.agent_mail(sess=self.st.session_for("claude", SID, "last remote name", origin_host="mac"))
+        self.homes.claude(SID, name="local collision")
+        response = json.dumps({"protocol": remote.PROTOCOL, "ok": False, "error": "unsupported RPC operation"})
+        with mock.patch.object(remote.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=response, stderr="")), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assert_sender(sent, "last remote name (claude@mac)")
+        self.assertIn("unsupported RPC operation", err.getvalue())
+
+    def test_peer_reader_failures_and_invalid_protocol_are_not_treated_as_offline(self):
+        self.agent_mail(sess=self.st.session_for("codex", SID, "old name", origin_host="mac"))
+        responses = (json.dumps({"protocol": remote.PROTOCOL, "ok": False, "error": "native metadata unreadable"}),
+                     "not a JSON response")
+        for response in responses:
+            with self.subTest(response=response), mock.patch.object(
+                    remote.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=response, stderr="")):
+                with self.assertRaises(remote.RemoteError):
+                    self.listed()
+
+    def test_dead_claude_entry_does_not_hide_a_later_persisted_rename(self):
+        sent = self.agent_mail()
+        self.homes.claude(SID, name="stale entry", live=False)
+        self.transcript({"type": "custom-title", "sessionId": SID, "customTitle": "final name"})
+        self.assert_sender(sent, "final name (claude)")
+
+    def test_only_an_unfinished_final_rename_record_is_skipped(self):
+        sent = self.agent_mail()
+        transcript = self.transcript({"type": "custom-title", "sessionId": SID, "customTitle": "known name"})
+        with transcript.open("a") as fh:
+            fh.write('{"type":"custom-title",')
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assert_sender(sent, "known name (claude)")
+        self.assertIn("incomplete rename record", err.getvalue())
+        with transcript.open("a") as fh:
+            fh.write("\n")  # a completed corrupt record is a metadata error
+        with self.assertRaisesRegex(ValueError, "rename record"):
+            self.listed()
+
+    def test_ambiguous_native_identity_is_an_error(self):
+        self.agent_mail()
+        self.homes.claude(SID, name="one live entry")
+        self.homes.claude(SID, name="another live entry")
+        with self.assertRaisesRegex(ValueError, "ambiguous.*" + SID):
+            self.listed()
+
+    def test_sender_names_preserve_identity_order_when_renames_leave_agents_unchanged(self):
+        identities = (SID, MAC_SID, "00000000-0000-4000-8000-000000000001")
+        names = ("alpha", "beta", "alpha")
+        sessions = [self.st.session_for("claude", sid, name, origin_host=HOST)
+                    for sid, name in zip(identities, names)]
+        entries = [self.homes.claude(sid, name=name) for sid, name in zip(identities, names)]
+        first = self.agent_mail(sess=sessions[0], at=10)
+        thread = first["thread_id"]
+        reply = self.his_mail(thread, at=15)
+        for at, session in enumerate((sessions[1], sessions[2], sessions[0]), 20):
+            self.agent_mail(sess=session, inb=reply, at=at)
+        before = self.listed()[thread]
+        self.assertEqual(before["agents"], ["alpha (claude)", "beta (claude)"])
+        self.assertEqual(before["sender_names"], ["alpha (claude)", "beta (claude)", "alpha (claude)"])
+        # Only the third author's native name changes: no new message and both distinct display labels remain.
+        entry = json.loads(entries[2].read_text())
+        entries[2].write_text(json.dumps(dict(entry, name="beta")))
+        after = self.listed()[thread]
+        self.assertEqual(after["sender_names"], ["alpha (claude)", "beta (claude)", "beta (claude)"])
+        for key in ("last", "count", "agents", "newest"):
+            self.assertEqual(after[key], before[key])
+        shown = mailbox.show(self.st, CFG, thread, 2e9)
+        self.assertEqual(shown["thread"]["sender_names"], after["sender_names"])
+        self.assertEqual([m["from"] for m in shown["messages"] if not m["mine"]],
+                         ["alpha (claude)", "beta (claude)", "beta (claude)", "alpha (claude)"])
+
+    def test_sender_names_keep_system_and_group_identities_and_exclude_owner_messages(self):
+        first = self.agent_mail(sess=None, at=10)
+        thread = first["thread_id"]
+        reply = self.his_mail(thread, at=15)
+        for sid in (SID, MAC_SID):
+            group = self.st.session_for(routing.GROUP_CLI, sid, "same title", origin_host=HOST)
+            self.agent_mail(sess=group, inb=reply, at=20)
+        self.agent_mail(sess=None, inb=reply, at=30)
+        expected = ["mailroom", "group same title", "group same title"]
+        self.assertEqual(self.listed()[thread]["sender_names"], expected)
+        self.assertEqual(mailbox.show(self.st, CFG, thread, 2e9)["thread"]["sender_names"], expected)
+        owner_only = self.his_mail("owner-only", at=40, gid="owner-only")
+        self.assertEqual(self.listed()[owner_only["thread_id"]]["sender_names"], [])
+
+    def test_counts_only_reads_never_resolve_names(self):
+        self.agent_mail()
+        self.agent_mail(sess=self.st.session_for("codex", SID, "remote", origin_host="mac"))
+        for op in ("summary", "unread_kept"):
+            with self.subTest(op=op), mock.patch.object(
+                    registry, "session_names", side_effect=AssertionError("counts do not need native metadata")), \
+                    mock.patch.object(remote, "call", side_effect=AssertionError("counts do not need SSH")):
+                result = mailbox.summary(self.st, CFG, 2e9) if op == "summary" else \
+                    mailbox.unread_kept(self.st, CFG, 0, 2e9)
+                self.assertEqual(result, {"inbox": 2, "unread": 2, "read": []} if op == "summary" else (0, None))
+
+    def test_exited_names_discover_transcripts_once_for_all_identities(self):
+        for sid in (SID, MAC_SID, "00000000-0000-4000-8000-000000000001"):
+            self.agent_mail(sess=self.st.session_for("claude", sid, "old", origin_host=HOST))
+            self.transcript({"type": "custom-title", "sessionId": sid, "customTitle": "exited name"})
+        with mock.patch.object(registry, "claude_homes", wraps=registry.claude_homes) as homes_read:
+            listed = self.listed()
+        self.assertTrue(all(t["agents"] == ["exited name (claude)"] for t in listed.values()))
+        self.assertLessEqual(homes_read.call_count, 2)  # Registry and transcript discovery, independent of authors.
+
+    def test_offline_peer_backoff_is_shared_by_separate_store_connections(self):
+        sent = self.agent_mail(sess=self.st.session_for("codex", SID, "remote", origin_host="mac"))
+        db = self.st.con.execute("pragma database_list").fetchone()[2]
+        # SSH is a network boundary. Simulate its timeout; cache state and the next command's connection are real.
+        with mock.patch.object(remote.subprocess, "run", side_effect=subprocess.TimeoutExpired("ssh", 1)) as ssh, \
+                mock.patch.object(time, "time", return_value=1000) as now, \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.listed()
+            other = Store(db)
+            try:
+                mailbox.show(other, CFG, sent["thread_id"], 2e9)
+            finally:
+                other.con.close()
+            self.assertEqual(ssh.call_count, 1)
+            self.assertEqual(ssh.call_args.kwargs["timeout"], 1)
+            now.return_value = 1031
+            self.listed()
+            self.assertEqual(ssh.call_count, 2)
+        self.assertIn("retaining last known names", err.getvalue())
+
+    def test_successful_peer_cache_expires_and_new_identities_invalidate_it(self):
+        sent = self.agent_mail(sess=self.st.session_for("codex", SID, "old", origin_host="mac"))
+        current_name = "new"
+
+        # Only SSH is substituted. Name refresh, its persistent lease and thread rendering are real.
+        def ssh_answer(_cmd, **_kwargs):
+            return mock.Mock(returncode=0, stderr="", stdout=json.dumps({
+                "protocol": remote.PROTOCOL, "ok": True,
+                "result": [{"cli": "codex", "id": SID, "name": current_name}]}))
+
+        with mock.patch.object(remote.subprocess, "run", side_effect=ssh_answer) as ssh, \
+                mock.patch.object(time, "time", return_value=1000) as now:
+            self.assert_sender(sent, "new (codex@mac)")
+            self.assertEqual(ssh.call_count, 1)
+            current_name = "newer"
+            self.assert_sender(sent, "new (codex@mac)")
+            now.return_value = 1006
+            self.assert_sender(sent, "newer (codex@mac)")
+            self.assertEqual(ssh.call_count, 2)
+            self.agent_mail(sess=self.st.session_for("codex", MAC_SID, "another", origin_host="mac"))
+            self.listed()
+            self.assertEqual(ssh.call_count, 3)
+
+    def test_a_prefetch_during_another_process_refresh_does_not_start_more_ssh(self):
+        sent = self.agent_mail(sess=self.st.session_for("codex", SID, "old", origin_host="mac"))
+        db = self.st.con.execute("pragma database_list").fetchone()[2]
+        prefetched = []
+
+        # Only SSH is substituted. Reenter through a separate DB connection while the first peer call is in flight.
+        def ssh_answer(_cmd, **_kwargs):
+            if not prefetched:
+                prefetched.append(True)
+                other = Store(db)
+                try:
+                    prefetched.append(mailbox.show(other, CFG, sent["thread_id"], 2e9))
+                finally:
+                    other.con.close()
+            return mock.Mock(returncode=0, stderr="", stdout=json.dumps({
+                "protocol": remote.PROTOCOL, "ok": True,
+                "result": [{"cli": "codex", "id": SID, "name": "renamed"}]}))
+
+        with mock.patch.object(remote.subprocess, "run", side_effect=ssh_answer) as ssh:
+            self.assert_sender(sent, "renamed (codex@mac)")
+        self.assertEqual(ssh.call_count, 1)
+        self.assertEqual(prefetched[1]["thread"]["sender_names"], ["old (codex@mac)"])
+
+    def test_expired_refresh_owner_cannot_finish_a_newer_claim(self):
+        db = self.st.con.execute("pragma database_list").fetchone()[2]
+        token = self.st.claim_refresh("fixture", "identities", 1000, 5)
+        other = Store(db)
+        try:
+            self.assertIsNone(other.claim_refresh("fixture", "identities", 1000, 5))
+            newer = other.claim_refresh("fixture", "identities", 1006, 5)
+            self.st.finish_name_refresh("fixture", token, 9999, names={})
+            self.assertEqual(json.loads(other.get_meta("fixture"))["next"], 1011)
+            other.finish_name_refresh("fixture", newer, 1010, names={})
+            self.assertIsNotNone(self.st.claim_refresh("fixture", "identities", 1010, 5))
+        finally:
+            other.con.close()
+
+    def test_expired_remote_result_does_not_overwrite_a_newer_observation(self):
+        sent = self.agent_mail(sess=self.st.session_for("codex", SID, "old", origin_host="mac"))
+        db = self.st.con.execute("pragma database_list").fetchone()[2]
+        in_flight = []
+
+        # SSH is the boundary. Pause the first observation while a newer process takes over its expired lease.
+        def ssh_answer(_cmd, **_kwargs):
+            name = "newer"
+            if not in_flight:
+                in_flight.append(True)
+                now.return_value = 1006
+                other = Store(db)
+                try:
+                    mailbox.show(other, CFG, sent["thread_id"], 2e9)
+                finally:
+                    other.con.close()
+                name = "stale"
+            return mock.Mock(returncode=0, stderr="", stdout=json.dumps({
+                "protocol": remote.PROTOCOL, "ok": True,
+                "result": [{"cli": "codex", "id": SID, "name": name}]}))
+
+        with mock.patch.object(time, "time", return_value=1000) as now, \
+                mock.patch.object(remote.subprocess, "run", side_effect=ssh_answer) as ssh:
+            self.listed()
+            self.assertEqual(self.st.session_by_tag(sent["tag"])["session_name"], "newer")
+            self.assert_sender(sent, "newer (codex@mac)")
+        self.assertEqual(ssh.call_count, 2)
+
+    def test_remote_reader_errors_are_never_hidden_by_the_refresh_cache(self):
+        self.agent_mail(sess=self.st.session_for("codex", SID, "old", origin_host="mac"))
+        result = mock.Mock(returncode=0, stderr="", stdout=json.dumps({
+            "protocol": remote.PROTOCOL, "ok": False, "error": "native metadata unreadable"}))
+        with mock.patch.object(remote.subprocess, "run", return_value=result) as ssh:
+            for _ in range(2):
+                with self.assertRaisesRegex(remote.RemoteOperationError, "native metadata unreadable"):
+                    self.listed()
+            self.assertEqual(ssh.call_count, 2)
+
+    def test_remote_name_refresh_settings_reject_invalid_limits(self):
+        for key, value in (("remote_names_seconds", -1), ("remote_names_retry_seconds", True),
+                           ("remote_names_timeout", 0), ("remote_names_timeout", float("inf"))):
+            with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
+                outbound.mailbox_settings(dict(CFG, mailbox={key: value}))
+
+    def test_repeated_recipient_headers_are_parsed_once_per_read(self):
+        for _ in range(4):
+            self.agent_mail()
+        with mock.patch.object(mailbox, "getaddresses", wraps=mailbox.getaddresses) as parsed:
+            self.assertEqual(len(self.listed()), 4)
+        self.assertLessEqual(parsed.call_count, 1)
 
 
 class ResearcherSwitch(Mailbox):
@@ -798,6 +1179,7 @@ class Listing(Mailbox):
         got = self.listed()[t]
         self.assertEqual(got, {
             "id": t, "subject": "Run A results", "agents": ["mailtab (claude)", "orchestrator", "mailroom"],
+            "sender_names": ["mailtab (claude)", "orchestrator", "mailroom"],
             "snippet": " ".join(long.split())[:mailbox.SNIPPET_CHARS - 1].rstrip() + "…", "last": 170, "count": 4,
             "unread": True, "box": "inbox", "snooze_until": None, "newest": 3, "attachments": True, "fast": None,
             "researcher": None})

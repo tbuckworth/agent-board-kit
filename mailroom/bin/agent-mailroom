@@ -21,8 +21,8 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from agentmail import (alerts, config, deliver, fastmode, gmail, groupmail, mailroom, orchestrate,  # noqa: E402
-                       outbound, recovery, remarkable, researchermode, review, routing, statuslog)
+from agentmail import (alerts, config, deliver, fastmode, gmail, groupcmd, groupmail, mailroom,  # noqa: E402
+                       orchestrate, outbound, recovery, remarkable, researchermode, review, routing, statuslog)
 from agentmail.groups import GroupError  # noqa: E402
 from agentmail.watch import log  # noqa: E402
 from agentmail.store import Store  # noqa: E402
@@ -30,6 +30,9 @@ from agentmail.store import Store  # noqa: E402
 STOP = False
 # When Gmail has dropped the history cursor, the inbox is searched from the last poll for at most this many messages.
 RESCAN_LIMIT = 1000
+# The machines whose agents' names the pass after each poll leaves for a while, {machine: until when}
+# (groupcmd.follow_renames).
+PEERS_AWAY = {}
 
 
 def on_signal(signum, frame):
@@ -434,9 +437,10 @@ def fast_pass(svc, st, cfg, counting):
 def watchdog(svc, st, cfg):
     """After a poll, with no model call: alert the owner to quota events in the status log (the store's
     watchdog_quota_ts records how far it has read), retry the notices of held replies that failed to go out, mail
-    the owner about each new group (groupmail.announce), send the drafts the pre-send review held past
-    fallback_minutes by running `agent-mail flush-drafts`, and, with mail to the owner kept for the Mail tab alone and
-    Gmail on, nudge them through Gmail when some is waiting (alerts.nudge)."""
+    the owner about each new group (groupmail.announce), carry each renamed agent over in its groups
+    (groupcmd.follow_renames), send the drafts the pre-send review held past fallback_minutes by running `agent-mail
+    flush-drafts`, and, with mail to the owner kept for the Mail tab alone and Gmail on, nudge them through Gmail when
+    some is waiting (alerts.nudge)."""
     now = time.time()
     # quota notifications written to the status log by the Notification hook
     last = float(st.get_meta("watchdog_quota_ts", now - 3600))
@@ -459,6 +463,12 @@ def watchdog(svc, st, cfg):
             log("group  mailed %s about group %r (%s)" % (cfg["owner_name"], g.title, g.id))
     except Exception as e:
         log("group mail failed: %s: %s; tried again after the next poll" % (type(e).__name__, e))
+    # each agent in a group stays a member when it renames itself
+    try:
+        for line in groupcmd.follow_renames(cfg, PEERS_AWAY, time.time()):
+            log("group  " + line)
+    except Exception as e:
+        log("group renames failed: %s: %s; tried again after the next poll" % (type(e).__name__, e))
     # mail the pre-send review sent back that its agent neither revised nor withdrew in time: send it as is
     if st.stale_drafts(now - 60 * review.settings(cfg)["fallback_minutes"]):
         try:

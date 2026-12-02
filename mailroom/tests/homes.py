@@ -3,6 +3,7 @@ of Claude Code and Codex (agentmail/registry.py); and a repo whose worktree has 
 lacks; and agent-group's commands run with their arguments filled in (run_group). A test writes and reads real files
 there instead of stubbing the code that does, and nothing touches the live config, status log, ~/.claude or ~/.codex.
 It imports isolate_state, then agentmail: a test module puts the repo on sys.path before importing it."""
+import contextlib
 import json
 import os
 import shutil
@@ -13,7 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 import isolate_state  # noqa: F401  (temporary state dirs and the test identity; before agentmail)
-from agentmail import config, groupcmd, groups, registry, statuslog
+from agentmail import config, groupcmd, groups, registry, statuslog, switch
 
 
 def temp_dir(test):
@@ -111,9 +112,9 @@ def dead_pid():
 
 class Homes:
     """A Claude home for each login and a Codex home, in a temporary folder; until the test ends the registry reads
-    them and config.json names the logins. logins: the Claude logins' names, the first being the default login
-    (~/.claude) and each other one a second login with its own config dir (.claude-<name>). cfg: more config.json
-    keys."""
+    them, config.json names the logins and agent-switch's successions file is there too. logins: the Claude logins'
+    names, the first being the default login (~/.claude) and each other one a second login with its own config dir
+    (.claude-<name>). cfg: more config.json keys."""
 
     def __init__(self, test, logins=("default",), cfg=None):
         self.test = test
@@ -131,6 +132,16 @@ class Homes:
         for name, value in (("DEFAULT_CLAUDE_HOME", self.default), ("CLAUDE_HOME", self.default),
                             ("CODEX_HOME", self.codex_home)):
             patch(test, registry, name, value)
+        patch(test, switch, "SUCCESSIONS", self.base / "successions.jsonl")
+
+    @contextlib.contextmanager
+    def active(self):
+        """Temporarily read this home's registries and config, for a peer RPC in a test with local homes too."""
+        with mock.patch.object(config, "CONFIG_PATH", self.config), \
+                mock.patch.object(registry, "DEFAULT_CLAUDE_HOME", self.default), \
+                mock.patch.object(registry, "CLAUDE_HOME", self.default), \
+                mock.patch.object(registry, "CODEX_HOME", self.codex_home):
+            yield
 
     def claude(self, sid, name="", login=None, live=True, cwd="/w", updated_at=0, **fields):
         """A Claude session's registry entry on login (default: the default login): live is this process's pid with
@@ -171,14 +182,32 @@ class Homes:
             self.test.addCleanup(holder.wait)
             self.test.addCleanup(holder.kill)
 
+    def claude_entry(self, sid):
+        """The path of Claude session sid's registry entry on the default login."""
+        for path in (self.default / "sessions").glob("*.json"):
+            if json.loads(path.read_text())["sessionId"] == sid:
+                return path
+        raise LookupError("no registry entry for claude session %s" % sid)
 
-def run_group(cfg, who, action, **args):
+    def rename(self, cli, sid, name):
+        """/rename in a session: a Claude session's registry entry (default login) takes the name, and a Codex
+        thread's new name is added to the session index, as each CLI records it."""
+        if cli == "claude":
+            path = self.claude_entry(sid)
+            path.write_text(json.dumps(dict(json.loads(path.read_text()), name=name)))
+        else:
+            with open(self.codex_home / "session_index.jsonl", "a") as fh:
+                fh.write(json.dumps({"id": sid, "thread_name": name}) + "\n")
+
+
+def run_group(cfg, who, action, session=None, **args):
     """agent-group's command action for who (groupcmd.run), every argument groupcmd.ACTIONS lists for it None but
-    those given, and a new id for a post or a group when none is."""
+    those given, and a new id for a post or a group when none is. session: the {cli, id} of the session who runs in,
+    as agent-group passes it, or None, as for the owner."""
     full = {k: None for k in groupcmd.ACTIONS[action]}
     full.update(args)
     if action == "post" and full["post_id"] is None:
         full["post_id"] = groups.new_id()
     if action == "new" and full["group_id"] is None:
         full["group_id"] = groups.new_id()
-    return groupcmd.run(cfg, who, action, full)
+    return groupcmd.run(cfg, who, action, full, session)

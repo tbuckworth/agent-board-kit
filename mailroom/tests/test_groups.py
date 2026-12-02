@@ -24,7 +24,7 @@ import fakes  # noqa: E402
 import homes  # noqa: E402
 from scripts import load_script  # noqa: E402
 from agentmail import (alerts, cli, config, deliver, groupcmd, groupmail, groups, mailroom, outbound,  # noqa: E402
-                       remote, routing, rpc, statuslog)
+                       remote, routing, rpc, statuslog, switch)
 from agentmail.store import Store  # noqa: E402
 from agentmail.groups import GroupError, member  # noqa: E402
 
@@ -390,7 +390,9 @@ class Rules(Base):
         self.set_(OWNER, gid, title="T2")                   # bob stays a member: not looked up
         with self.assertRaisesRegex(GroupError, "no session is named zed"):
             self.set_(OWNER, gid, members="alice,bob,zed")
-        self.set_(OWNER, gid, members="alice,bob-2")
+        with contextlib.redirect_stderr(io.StringIO()) as err:   # its lookup by the new name carries bob over
+            self.set_(OWNER, gid, members="alice,bob-2")
+        self.assertIn("bob@desktop is now bob-2", err.getvalue())
         with groups.store() as st:
             self.assertEqual(st.group(gid).members, [A, member(DESK, "bob-2")])
 
@@ -446,13 +448,15 @@ class Rules(Base):
 
     def test_default_alerts_come_from_config_and_must_exist(self):
         cfg = dict(self.cfg, groups={"default_alerts": "all"})
-        gid = groupcmd.run(cfg, A, "new", {"title": "T", "members": "bob", "task": None, "json": False, "group_id": groups.new_id()}).split(
+        gid = groupcmd.run(cfg, A, "new", {"title": "T", "members": "bob", "task": None, "json": False,
+                                          "group_id": groups.new_id()}, None).split(
             "agent-group post ")[1].split()[0]
         with groups.store() as st:
             self.assertEqual(st.group(gid).alerts(B, None), "all")
         with self.assertRaisesRegex(ValueError, "default_alerts must be one of all, addressed, named, joined, never"):
             groupcmd.run(dict(self.cfg, groups={"default_alerts": "loud"}), A, "new",
-                         {"title": "T2", "members": "bob", "task": None, "json": False, "group_id": groups.new_id()})
+                         {"title": "T2", "members": "bob", "task": None, "json": False, "group_id": groups.new_id()},
+                         None)
         self.assertEqual([r["title"] for r in json.loads(self.run_(OWNER, "list", json=True))], ["T"])   # none written
 
     def test_only_the_owner_hides_and_agents_still_see_it(self):
@@ -614,11 +618,11 @@ class Machines(Base):
         gid = self.group(OWNER, "T", "alice,mac-agent@mac")
         full = {k: None for k in groupcmd.ACTIONS["post"]}
         full.update(group=gid, text="alice, from the Mac", post_id=groups.new_id())
-        groupcmd.proxy(self.mac_cfg, M, "post", full)
+        groupcmd.proxy(self.mac_cfg, M, "post", full, {"cli": "claude", "id": MAC_ID})
         self.assertEqual(self.names_delivered(), ["alice"])
         self.assertEqual(json.loads(self.run_(OWNER, "posts", group=gid, json=True))[0]["from"], MAC)
         with self.assertRaisesRegex(remote.RemoteError, "machine that asked"):   # an actor on another machine
-            groupcmd.proxy(self.mac_cfg, A, "post", dict(full, post_id=groups.new_id()))
+            groupcmd.proxy(self.mac_cfg, A, "post", dict(full, post_id=groups.new_id()), None)
 
 
 class ByEmail(Base):
@@ -983,15 +987,16 @@ class Command(Base):
 
     def test_another_owner_name_is_the_one_agents_read(self):
         cfg = dict(self.cfg, owner_name="Robin")
-        gid = groupcmd.run(cfg, OWNER, "new", {"title": "T", "members": "alice", "task": None, "json": False, "group_id": groups.new_id()}).split(
+        gid = groupcmd.run(cfg, OWNER, "new", {"title": "T", "members": "alice", "task": None, "json": False,
+                                               "group_id": groups.new_id()}, None).split(
             "agent-group post ")[1].split()[0]
         groupcmd.run(cfg, OWNER, "post", {"group": gid, "text": "hi", "reply_to": None, "post_id": groups.new_id(),
-                                          "topic": None, "new_topic": None})
+                                          "topic": None, "new_topic": None}, None)
         head = self.delivered[0][1].split("\n")[0]
         self.assertIn("from Robin at ", head)
         self.assertIn("Robin's own post", head)
         with self.assertRaisesRegex(GroupError, "Robin reads posts"):
-            groupcmd.run(cfg, OWNER, "inbox", {"group": None, "recent": False})
+            groupcmd.run(cfg, OWNER, "inbox", {"group": None, "recent": False}, None)
         homes.config_file(self, {"owner_name": "Robin"})
         code, _, err = self.main(["list"], self.env)
         self.assertIn("--as owner (the board)", err)
@@ -1054,6 +1059,258 @@ class Command(Base):
         self.assertEqual(code, 0)
         self.assertIn("posted %s" % pid, out)
         self.assertEqual(self.delivered[0][1].split("\n", 1)[1], "bob: piped text")
+
+    def test_each_command_and_the_hook_say_which_session_runs_them(self):
+        """The session a command runs in is recorded as its name's (Renames), from the hook's notices too; the owner's
+        commands name none."""
+        gid = self.group(A, "T", "bob")
+        with groups.store() as st:
+            st.save_sessions({})
+        self.main(["show", gid], dict(self.env, CODEX_THREAD_ID=DAVE_ID))
+        self.main(["list", "--as", "owner"], self.env)
+        self.run_(A, "post", group=gid, text="quiet one")
+        hook = json.dumps({"session_id": BOB_ID})
+        self.assertNotEqual(self.main(["hook", "--cli", "claude"], self.env, hook)[1], "")
+        with groups.store() as st:
+            self.assertEqual(st.sessions(), {DESK: {"dave": {"cli": "codex", "id": DAVE_ID},
+                                                    "bob": {"cli": "claude", "id": BOB_ID}}})
+
+
+ALICE_ID, BOB_ID, CAROL_ID = ("00000000-0000-4000-8000-00000000000%d" % i for i in range(3))
+DAVE_ID, MAC_ID = "01a00000-0000-7000-8000-000000000000", "00000000-0000-4000-8000-0000000000aa"
+NEWCOMER_ID, THREAD_ID = "00000000-0000-4000-8000-0000000000bb", "01a00000-0000-7000-8000-0000000000cc"
+A2, C2, M2 = member(DESK, "alice2"), member(DESK, "carol2"), member(MAC, "mac-agent2")
+
+
+class Renames(Base):
+    """An agent that renames itself (/rename) stays a member under its new name: the mailroom's pass after each poll
+    (groupcmd.follow_renames) and each command (groupcmd.seen) follow the session behind each agent's name. Each CLI's
+    own record of a rename is written in the temporary registries (homes.Homes.rename); the Mac's registry is these
+    same homes, reached through the stand-in for SSH, which also stands in for a Mac that cannot be reached."""
+
+    def setUp(self):
+        super().setUp()
+        self.away = {}   # the machines follow_renames leaves for a while, as the daemon keeps them across passes
+        self.mac_down = False
+        through = remote.subprocess.run
+
+        def ssh_run(cmd, input, capture_output, text, timeout):
+            if self.mac_down and cmd[-2] == "mac-alias":
+                return mock.Mock(returncode=255, stdout="",
+                                 stderr="ssh: connect to host mac-alias port 22: Host is down")
+            return through(cmd, input=input, capture_output=capture_output, text=text, timeout=timeout)
+        homes.patch(self, remote, "subprocess", types.SimpleNamespace(run=ssh_run,
+                                                                       TimeoutExpired=subprocess.TimeoutExpired))
+
+    def follow(self, now=None):
+        return groupcmd.follow_renames(self.cfg, self.away, time.time() if now is None else now)
+
+    def kinds(self, gid):
+        """The kinds of the group's envelopes, oldest first."""
+        with groups.store():
+            return [e["kind"] for e in groups.distinct(groups.jsonfile.read_lines(groups.ROOT / "records"
+                                                                                  / (gid + ".jsonl")))]
+
+    def test_a_renamed_member_keeps_its_place_its_unread_posts_and_its_alerts(self):
+        gid = self.group(OWNER, "Release", "alice,bob")
+        self.run_(B, "post", group=gid, text="first plots", new_topic="Plots")
+        topic = self.stored(gid).topics()[0]["id"]
+        self.run_(A, "inbox")
+        self.run_(A, "alerts", group=gid, alerts="all")
+        self.run_(A, "alerts", group=gid, alerts="never", topic=topic)
+        self.h.rename("claude", ALICE_ID, "alice2")
+        out = self.run_(B, "post", group=gid, text="alice: ready?")   # posted while she is being renamed
+        self.assertIn("alice@desktop: kept unread: no session is named alice", out)
+        with self.assertRaisesRegex(GroupError, "not a member"):   # until the mailroom follows the rename
+            self.run_(A2, "post", group=gid, text="here")
+        lines = self.follow()
+        self.assertEqual(len(lines), 1, lines)
+        self.assertTrue(lines[0].startswith('alice@desktop is now alice2: a member as alice2 of "Release"'), lines)
+        self.assertEqual(self.stored(gid).members, [A2, B])
+        shown = json.loads(self.run_(A2, "show", group=gid, json=True))
+        self.assertEqual((shown["alerts"], shown["topic_alerts"], shown["unread"]), ("all", {topic: "never"}, 1))
+        self.assertTrue(groups.take_flag("alice2"))   # told of the post at her next prompt
+        self.assertTrue(self.run_(A2, "notices").startswith('Not an error: 1 quiet post in "Release"'))
+        self.delivered.clear()
+        self.run_(B, "post", group=gid, text="alice2: and now?")
+        self.assertEqual(self.names_delivered(), ["alice2"])
+        self.assertIn("posted", self.run_(A2, "post", group=gid, text="here"))
+        with self.assertRaisesRegex(GroupError, "not a member"):
+            self.run_(A, "post", group=gid, text="by the name she gave up")
+        kinds = self.kinds(gid)
+        self.assertEqual(self.follow(), [])   # carried over once
+        self.assertEqual(self.kinds(gid), kinds)
+
+    def test_an_agent_that_takes_its_old_name_back_keeps_its_latest_settings(self):
+        gid = self.group(OWNER, "T", "alice,bob")
+        self.run_(B, "post", group=gid, text="plots", new_topic="Plots")
+        topic = self.stored(gid).topics()[0]["id"]
+        for whole, mine in (("never", {}), ("all", {})):   # for the group alone; the same for the group as before
+            with self.subTest(whole=whole):
+                self.run_(A, "alerts", group=gid, alerts="all")
+                self.run_(A, "alerts", group=gid, alerts="never", topic=topic)
+                self.h.rename("claude", ALICE_ID, "alice2")
+                self.follow()
+                self.run_(A2, "alerts", group=gid, alerts=whole)   # ends her setting for the topic
+                self.h.rename("claude", ALICE_ID, "alice")
+                self.assertTrue(self.follow()[0].startswith("alice2@desktop is now alice: a member as alice of"))
+                self.assertEqual(self.stored(gid).members, [A, B])
+                shown = json.loads(self.run_(A, "show", group=gid, json=True))
+                self.assertEqual((shown["alerts"], shown["topic_alerts"]), (whole, mine))   # not what alice had
+
+    def test_a_mac_agent_s_rename_is_read_over_ssh_and_a_mac_out_of_reach_is_asked_again_later(self):
+        gid = self.group(OWNER, "T", "alice,mac-agent@mac")
+        self.h.rename("claude", MAC_ID, "mac-agent2")
+        self.mac_down = True
+        lines = self.follow(now=1000)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("cannot ask mac", lines[0])
+        self.assertIn("Host is down", lines[0])
+        self.assertEqual(self.stored(gid).members, [A, M])
+        self.mac_down = False
+        self.ssh.clear()
+        self.assertEqual(self.follow(now=1000 + groupcmd.AWAY_SECONDS - 1), [])
+        self.assertEqual(self.ssh, [])   # not asked again yet
+        lines = self.follow(now=1000 + groupcmd.AWAY_SECONDS)
+        self.assertIn((MAC, "session-names"), self.ssh)
+        self.assertTrue(lines[0].startswith("mac-agent@mac is now mac-agent2"), lines)
+        self.assertEqual(self.stored(gid).members, [A, M2])
+        self.delivered.clear()
+        self.run_(A, "post", group=gid, text="mac-agent2: over to you")
+        self.assertEqual(self.names_delivered(), ["mac-agent2"])
+
+    def test_a_mac_s_answer_that_is_not_what_was_asked_is_an_error_and_records_nothing(self):
+        gid = self.group(OWNER, "T", "mac-agent@mac")
+        answers = {"lookup": {"cli": "claude", "id": "mac-agent", "name": "mac-agent"},
+                   "session-names": [{"cli": "claude", "id": NEWCOMER_ID, "name": "someone"}]}
+
+        def ssh_run(cmd, input, capture_output, text, timeout):   # a Mac answering wrongly
+            result = answers[json.loads(input)["op"]]
+            return mock.Mock(returncode=0, stdout=json.dumps({"protocol": remote.PROTOCOL, "ok": True,
+                                                              "result": result}), stderr="")
+        with groups.store() as st:
+            before = st.sessions()
+        with mock.patch.object(remote, "subprocess", types.SimpleNamespace(run=ssh_run,
+                                                                           TimeoutExpired=subprocess.TimeoutExpired)):
+            with self.assertRaisesRegex(GroupError, "mac's answer names no session"):
+                self.run_(OWNER, "add", group=gid, members="other@mac")
+            with self.assertRaisesRegex(remote.RemoteError, "session-names answer is not understood"):
+                self.follow()
+        with groups.store() as st:
+            self.assertEqual(st.sessions(), before)
+        self.assertEqual(self.stored(gid).members, [M])
+
+    def test_an_agent_handed_over_to_codex_and_then_renamed_stays_a_member(self):
+        gid = self.group(OWNER, "T", "alice,bob")
+        # agent-switch hands alice over to Codex: her Claude session ends, and a Codex thread carries on as alice
+        self.h.claude_entry(ALICE_ID).unlink()
+        self.h.codex(THREAD_ID, "alice")
+        switch.record_succession(self.cfg, "alice", ("claude", ALICE_ID), ("codex", THREAD_ID))
+        self.assertEqual(self.follow(), [])   # the same name: nothing to carry over
+        self.h.rename("codex", THREAD_ID, "alice2")
+        self.assertTrue(self.follow()[0].startswith("alice@desktop is now alice2"))
+        self.assertEqual(self.stored(gid).members, [A2, B])
+        with groups.store() as st:
+            self.assertEqual(st.sessions()[DESK]["alice2"], {"cli": "codex", "id": THREAD_ID})
+
+    def test_a_later_session_that_takes_the_name_given_up_is_not_the_member(self):
+        gid = self.group(OWNER, "T", "alice,bob")
+        self.h.rename("claude", ALICE_ID, "alice2")
+        self.h.claude(NEWCOMER_ID, "alice")
+        self.follow()
+        self.assertEqual(self.stored(gid).members, [A2, B])
+        with self.assertRaisesRegex(GroupError, "not a member"):
+            self.run_(A, "post", group=gid, text="hello", session={"cli": "claude", "id": NEWCOMER_ID})
+        self.run_(B, "post", group=gid, text="alice2 and alice: who is here?")
+        self.assertEqual(self.names_delivered(), ["alice2"])
+
+    def test_a_newcomer_s_command_before_the_pass_carries_the_renamed_member_over_first(self):
+        gid = self.group(OWNER, "T", "alice,bob")
+        self.h.rename("claude", ALICE_ID, "alice2")
+        self.h.claude(NEWCOMER_ID, "alice")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaisesRegex(GroupError, "not a member"):
+            self.run_(A, "post", group=gid, text="hello", session={"cli": "claude", "id": NEWCOMER_ID})
+        self.assertIn("alice@desktop is now alice2", err.getvalue())
+        self.assertEqual(self.stored(gid).members, [A2, B])
+        self.assertEqual(self.follow(), [])
+
+    def test_the_new_name_s_own_first_command_carries_it_over(self):
+        gid = self.group(OWNER, "T", "alice,bob")
+        self.h.rename("claude", ALICE_ID, "alice2")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertIn("posted", self.run_(A2, "post", group=gid, text="renamed", session={"cli": "claude",
+                                                                                            "id": ALICE_ID}))
+        self.assertEqual(self.stored(gid).members, [A2, B])
+
+    def test_the_board_s_set_of_the_new_name_after_the_pass_changes_nothing(self):
+        gid = self.group(OWNER, "Sub", "alice,bob")
+        self.h.rename("claude", ALICE_ID, "alice2")
+        self.follow()
+        self.assertIn("nothing changed", self.run_(OWNER, "set", group=gid, members="alice2,bob"))
+
+    def test_the_board_s_set_of_the_new_name_before_the_pass_leaves_it_the_unread_posts_and_alerts(self):
+        gid = self.group(OWNER, "Sub", "carol,bob")
+        self.run_(C, "alerts", group=gid, alerts="all")
+        self.offline.add("carol")
+        self.run_(B, "post", group=gid, text="for later")
+        self.h.rename("claude", CAROL_ID, "carol2")
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertIn("nothing changed", self.run_(OWNER, "set", group=gid, members="carol2,bob"))
+        self.assertIn("carol@desktop is now carol2", err.getvalue())   # her lookup by her new name carried her
+        self.assertEqual(self.stored(gid).members, [B, C2])
+        shown = json.loads(self.run_(C2, "show", group=gid, json=True))
+        self.assertEqual((shown["alerts"], shown["unread"]), ("all", 1))
+        kinds = self.kinds(gid)
+        self.assertEqual(self.follow(), [])
+        self.assertEqual(self.kinds(gid), kinds)
+
+    def test_a_group_s_maker_is_its_new_name_and_its_change_is_an_addition_then_a_leave(self):
+        mine = self.group(A, "Mine", "bob")
+        theirs = self.group(B, "Theirs", "alice")
+        self.assertEqual(self.follow(), [])
+        self.h.rename("claude", ALICE_ID, "alice2")
+        line, = self.follow()
+        self.assertTrue(line.startswith("alice@desktop is now alice2: a member as alice2 of"), line)
+        self.assertEqual((self.stored(mine).maker, self.stored(mine).members), (A2, [A2, B]))
+        self.assertEqual((self.stored(theirs).maker, self.stored(theirs).members), (B, [A2, B]))
+        with groups.store():
+            hers = [e for e in groups.distinct(groups.jsonfile.read_lines(groups.ROOT / "records"
+                                                                          / (theirs + ".jsonl")))
+                    if e["kind"] == "group" and e["from_agent"] == "alice"]
+        self.assertEqual([("added_by" in e["body"], "leaving" in e["body"]) for e in hers],
+                         [(True, False), (False, True)])   # her addition of alice2, then her leave
+
+    def test_a_new_name_that_cannot_join_leaves_the_old_one_a_member(self):
+        for i in range(15):
+            self.h.claude("00000000-0000-4000-8000-0000000002%02d" % i, "s%d" % i)
+        gid = self.group(OWNER, "Full", "alice," + ",".join("s%d" % i for i in range(15)))
+        self.assertEqual(self.follow(), [])
+        self.h.rename("claude", ALICE_ID, "alice2")
+        line, = self.follow()
+        self.assertIn('alice stays in "Full" (%s)' % gid, line)
+        self.assertIn(A, self.stored(gid).members)
+
+    def test_the_pass_forgets_the_sessions_of_names_no_group_lists(self):
+        mine = self.group(OWNER, "Mine", "alice,bob")
+        self.run_(B, "leave", group=mine)
+        self.run_(D, "list", session={"cli": "codex", "id": DAVE_ID})   # dave, in no group, runs a command
+        self.assertEqual(self.follow(), [])
+        with groups.store() as st:
+            self.assertEqual(st.sessions(), {DESK: {"alice": {"cli": "claude", "id": ALICE_ID}}})
+
+    def test_a_proxied_command_says_its_session_and_a_malformed_one_is_refused(self):
+        gid = self.group(OWNER, "T", "alice,mac-agent@mac")
+        full = {k: None for k in groupcmd.ACTIONS["show"]}
+        full.update(group=gid)
+        with groups.store() as st:
+            st.save_sessions({})
+        groupcmd.proxy(self.mac_cfg, M, "show", full, {"cli": "claude", "id": MAC_ID})
+        with groups.store() as st:
+            self.assertEqual(st.sessions(), {MAC: {"mac-agent": {"cli": "claude", "id": MAC_ID}}})
+        for bad in ({"cli": "claude"}, {"cli": "gemini", "id": MAC_ID}, {"cli": "claude", "id": "mac-agent"}):
+            with self.subTest(bad=bad), self.assertRaisesRegex(remote.RemoteError, "the actor's session"):
+                groupcmd.proxy(self.mac_cfg, M, "show", full, bad)
 
 
 if __name__ == "__main__":

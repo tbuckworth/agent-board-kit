@@ -156,7 +156,35 @@ li.read .who, li.read .subj { color: var(--muted); }
   background-repeat: no-repeat; background-image: linear-gradient(90deg, transparent, var(--accent), transparent);
   animation: travel 1s linear infinite; }
 @keyframes travel { from { background-position: -40% 0; } to { background-position: 140% 0; } }
-.docwrap { position: relative; flex: 1; min-height: 0; }
+.threadcontent { display: flex; flex: 1; min-height: 0; flex-direction: column; }
+.thread { --plan-width: 300px; }
+.docwrap { position: relative; flex: 1; min-height: 0; min-width: 0; }
+.planview { order: -1; flex: none; border-bottom: 1px solid var(--line); background: var(--docbg); }
+.planview summary { padding: 12px 16px; cursor: pointer; font-size: 14px; }
+.planview summary strong { margin-right: 12px; }
+#planlabel { color: var(--muted); font-size: 13px; display: inline-block; vertical-align: bottom;
+  max-width: 60%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.planbody { padding: 0 16px 16px; max-height: 38vh; overflow-y: auto; font-size: 14px; }
+.planbody label, .planmeta { color: var(--muted); font-size: 12px; }
+.planbody select { display: block; width: 100%; margin-top: 6px; padding: 8px; color: var(--fg);
+  background: var(--docbg); border: 1px solid var(--line); border-radius: 6px; font: inherit; }
+.planmeta, #plannote { margin: 12px 0; overflow-wrap: anywhere; }
+.plansteps { list-style: none; margin: 12px 0 0; padding: 0; }
+.plansteps li { display: flex; align-items: baseline; gap: 10px; padding: 10px 8px; border-radius: 6px;
+  overflow-wrap: anywhere; line-height: 1.4; }
+.plansteps .stepmark { color: var(--muted); flex: 0 0 18px; font-variant-numeric: tabular-nums; }
+.plansteps .steptext { min-width: 0; }
+.plansteps .completed .steptext { text-decoration: line-through; color: var(--muted); }
+.plansteps .not_run .steptext { color: var(--muted); }
+.plansteps .in_progress { background: var(--field); font-weight: 600; }
+.plansteps .in_progress .stepmark { color: var(--accent); }
+.plansteps small { display: block; font-size: 11px; font-weight: 500; color: var(--muted); }
+@media (min-width: 900px) {
+  .threadcontent { flex-direction: row; }
+  .planview { order: 0; width: var(--plan-width); border-bottom: 0; border-left: 1px solid var(--line); overflow-y: auto; }
+  .planbody { max-height: none; }
+  #replybutton { right: calc(var(--plan-width) + max(16px, env(safe-area-inset-right))); }
+}
 /* Mode buttons share a row, including when the phone is too narrow to fit the other thread actions. */
 .threadmodes { display: flex; justify-content: flex-end; gap: 4px; margin-right: 2px; }
 @media (max-width: 414px) {
@@ -256,7 +284,6 @@ li.read .who, li.read .subj { color: var(--muted); }
 .answer .note { display: block; width: calc(100% - 14px); margin: 6px 0 0 14px; min-height: 48px; max-height: 24dvh;
   field-sizing: content; resize: none; padding: 8px 10px; border-radius: 10px; border: 1px solid var(--line);
   background: var(--bg); color: var(--fg); font-size: 16px; line-height: 1.35; }
-.more { margin: 0; font-size: 13px; font-weight: 600; color: var(--snooze); }
 #files { list-style: none; margin: 0; padding: 0; font-size: 14px; color: var(--muted); }
 #files li { display: flex; align-items: center; gap: 8px; min-height: 44px; overflow-wrap: anywhere; }
 #files li span { flex: 1; min-width: 0; }

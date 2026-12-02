@@ -18,6 +18,7 @@ gmailstate   the agents' mail in the owner's Gmail (optional): whether it has be
              tab's forwards
 mailbox      the Mail tab: mail between the owner and the agents, read and changed as the owner through agent-mail
              mailbox
+mailplans    the Mail tab's latest recorded checklist for the exact session that sent a selected message
 mailforward  forwarding an agent's mail from the Mail tab: a fresh mail of it, made a draft in the owner's Gmail
 maildrafts   the owner's unsent replies, kept on the desktop and shared by the Mac app's windows and the phone, with
              recent versions

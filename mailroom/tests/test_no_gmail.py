@@ -147,7 +147,8 @@ class Config(NoGmail):
                        alert_to="pager@example.com", collaborators={OTHER: {"name": "Sam's agent"}},
                        remarkable={"address": "agents+rm@example.com"})
         self.assertEqual(outbound.mailbox_settings(self.cfg),
-                         {"owner_delivery": "local", "nudge_minutes": None, "gmail_alerts": [], "fast_minutes": 5})
+                         {"owner_delivery": "local", "nudge_minutes": None, "gmail_alerts": [], "fast_minutes": 5,
+                          "remote_names_seconds": 5, "remote_names_retry_seconds": 30, "remote_names_timeout": 1})
         self.assertEqual(config.alert_address(self.cfg), OWNER)
         self.assertEqual([line.split(":")[0] for line in outbound.gmail_ignored(self.cfg)],
                          ["mailbox.owner_delivery \"gmail\"", "mailbox.nudge_minutes", "mailbox.gmail_alerts", "alert_to",

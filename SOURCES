@@ -1,7 +1,7 @@
 # The upstream commit each part of the kit was last brought up to date with (for the maintainer's refresh).
 # component       upstream repo          commit    synced
-mailroom          agent-mailroom         9fcd61b   2026-11-27
-board             agent-board            b32d1ab   2026-11-27
+mailroom          agent-mailroom         0a6ca5b   2026-12-02
+board             agent-board            8cbc723   2026-12-02
 todo              to-do                  adb9732   2026-11-27
 cloud-watchdog    cloud-watchdog         e6e2ca0   2026-11-27
 # Hand-ported text, not merged by script:

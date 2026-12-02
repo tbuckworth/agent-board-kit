@@ -20,8 +20,9 @@ Nothing is changed or removed: each change is a new envelope, and fold works out
 records (step).
 
 The store keeps each group's envelopes in records/<group id>.jsonl under the mailroom state dir, each reader's unread
-posts in reads.json and one line per post's delivery in deliveries.jsonl, all under one lock. A notice waiting for an
-agent is a flag file in group-flags/ on the machine its session runs on, which the agent-group hook reads."""
+posts in reads.json, the session behind each name of the owner's agents in sessions.json (groupcmd, "Renames") and one
+line per post's delivery in deliveries.jsonl, all under one lock. A notice waiting for an agent is a flag file in
+group-flags/ on the machine its session runs on, which the agent-group hook reads."""
 import base64
 import collections
 import fcntl
@@ -566,6 +567,16 @@ class Reads:
                 out[gid] = fresh
         return out
 
+    def move(self, group_id, old, new, order):
+        """Give reader new reader old's unread and mentioned posts of the group, as a renamed member's, each list in
+        the order of order (the group's post ids, oldest first), and forget them for old."""
+        gone = self.data.get(old["device"], {}).get(old["agent"], {}).pop(group_id, None)
+        if gone is None:
+            return
+        e, rank = self._entry(new, group_id), {p: i for i, p in enumerate(order)}
+        for k in ("unread", "mentioned"):
+            e[k] = sorted(set(e[k]) | set(gone[k]), key=rank.__getitem__)
+
     def mention(self, reader, group_id, post_ids):
         e = self._entry(reader, group_id)
         unread = set(e["unread"])
@@ -584,7 +595,7 @@ def store():
 
 
 class Store:
-    """The groups on the central mailroom, under root (ROOT): records/<group id>.jsonl, reads.json and
+    """The groups on the central mailroom, under root (ROOT): records/<group id>.jsonl, reads.json, sessions.json and
     deliveries.jsonl. Use it as `with Store(root) as st:`, which holds root/.lock exclusively for the block, so that
     what a command reads cannot change before it writes."""
 
@@ -643,6 +654,14 @@ class Store:
 
     def save_reads(self, reads):
         jsonfile.write(self.root / "reads.json", reads.data, jsonfile.PRIVATE, None)
+
+    def sessions(self):
+        """{machine: {name: {"cli", "id"}}}: the session that each name of the owner's agents on each machine was last
+        seen to be (groupcmd, "Renames")."""
+        return jsonfile.read(self.root / "sessions.json")
+
+    def save_sessions(self, known):
+        jsonfile.write(self.root / "sessions.json", known, jsonfile.PRIVATE, None)
 
     def log_delivery(self, entry):
         """One line in deliveries.jsonl: what a post's delivery did, member by member."""

@@ -126,8 +126,8 @@ struct MailDocument: NSViewRepresentable {
     }
 }
 
-/// The web views thread documents show in. The tab's (`view`) is made on first use and kept while the app runs: a new
-/// WKWebView starts a WebKit process, a third of a second or more before its first document shows, so it is not made
+/// Mail's shared web-view behavior and thread-document factory. The tab's (`view`) is made on first use and kept:
+/// a new WKWebView starts a WebKit process, a third of a second or more before its first document shows, so it is not made
 /// anew each time the tab comes back, and `warm` starts it when the tab appears, before a thread is opened. Each
 /// popped-out thread's window (MailWindows) has one of its own, from `make`, which goes with the window.
 @MainActor
@@ -139,6 +139,12 @@ enum MailWeb {
     /// The smallest font a thread document is drawn in, whatever its mail asks (its CSS, or a <font size=> attribute):
     /// no text is too small to read.
     static let minimumFontSize: CGFloat = 9
+
+    /// Enable native trackpad scaling of Mail content, including enlarged items. Changes only this view's gesture
+    /// policy; its magnification is independent of the board's page zoom. Performs no I/O.
+    static func enableMagnification(in web: WKWebView) {
+        web.allowsMagnification = true
+    }
 
     /// A new web view with a loader of its own, locked down and with the app's scripts in their content worlds.
     static func make() -> MailWebView {
@@ -164,6 +170,7 @@ enum MailWeb {
                                                                 forMainFrameOnly: true, in: MailComments.world))
         config.userContentController.add(loader, contentWorld: MailComments.world, name: MailComments.handler)
         let web = MailWebView(loader: loader, configuration: config)
+        enableMagnification(in: web)
         web.comment = { [weak web] in if let web = web { web.loader.commentOnSelection(in: web) } }
         web.navigationDelegate = loader
         web.allowsBackForwardNavigationGestures = false

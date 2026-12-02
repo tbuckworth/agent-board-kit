@@ -280,6 +280,9 @@ struct Agent: Decodable, Identifiable, Equatable {
     var configDir: String?
     /// Set when it runs on a later login while the first one has room for its model (collector: classify.login_note).
     var loginNote: String?
+    /// The sessions it carried on, the nearest first: agent-switch's handoffs between Claude Code and Codex, each of
+    /// which starts a new session (collector: groups.earlier_sessions). Its tile takes their place (Layout.carryOn).
+    var previous: [String]?
 
     var agentState: AgentState { AgentState(rawValue: state) ?? (live ? .idle : .offline) }   // a newer collector's state
     var repoBranch: String {

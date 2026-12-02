@@ -608,6 +608,7 @@ final class MailStandIn {
                 var reply: [String: Any]?
                 switch action {
                 case "mail_show": reply = thread.flatMap(self.show)
+                case "mail_plan": reply = self.plan(request)
                 case "mail_list": reply = self.listing(request)
                 case "mail_mark": reply = self.mark(request)
                 case "mail_fast": reply = self.fast(request)
@@ -630,6 +631,16 @@ final class MailStandIn {
         answer["thread"] = thread
         answer["ok"] = true
         return answer
+    }
+
+    /// Saved SHOW fixtures may carry "plans": message key -> the mail_plan answer's plan object. A fixture without
+    /// one reports that absence explicitly, so UI tests and renders never contact the desktop for a real plan.
+    private func plan(_ request: [String: Any]) -> [String: Any]? {
+        guard let thread = request["thread"] as? String, let key = request["key"] as? String,
+              let show = shows[thread] else { return nil }
+        let plans = show["plans"] as? [String: [String: Any]]
+        let plan = plans?[key] ?? ["availability": "absent", "note": "No plan in this saved fixture.", "steps": []]
+        return ["ok": true, "thread": thread, "key": key, "plan": plan]
     }
 
     private func mark(_ request: [String: Any]) -> [String: Any]? {
@@ -939,6 +950,38 @@ enum LayoutTest {
         check(m.layout.order.contains("a") && m.layout.order.contains("b"), "delete group sends tiles to ungrouped")
         m.toggle(\.worktreesCollapsed)
         check(m.layout.worktreesCollapsed && !m.layout.offlineCollapsed, "a fixed section folds by itself")
+        // A handoff between Claude Code and Codex starts a new session: its tile takes the earlier one's place, in a
+        // sub-group or in Ungrouped's order, and the earlier sessions leave the layout (Layout.carryOn).
+        let h = BoardModel(layout: Layout(), persist: false)
+        h.layout.order = ["old", "x", "lone", "older", "y"]
+        let work = h.newGroup(name: "Work", with: "x")
+        let sub = h.newGroup(name: "Sub", with: "old", parent: work)
+        func tile(_ id: String, after earlier: [String]) -> [String: Any] {
+            var a = MailTest.agent(id, id, state: "idle", thread: "", lastOut: nil)
+            a["previous"] = earlier
+            return a
+        }
+        // The handoff record is written once the new session has appeared, so its tile is usually in Ungrouped by then.
+        if let first = MailTest.snapshot([tile("new", after: []), tile("lone2", after: []), tile("y", after: [])],
+                                         mailbox: false, check),
+           let later = MailTest.snapshot([tile("new", after: ["old", "older"]), tile("lone2", after: ["lone"]),
+                                          tile("y", after: [])], mailbox: false, check) {
+            h.apply(first)
+            check(h.layout.order == ["lone", "older", "y", "new", "lone2"], "new tiles start in Ungrouped: \(h.layout.order)")
+            h.apply(later)
+            h.apply(later)
+        }
+        check(h.layout.find(sub)?.members == ["new"], "a handed-over tile takes its sub-group place: \(h.layout.find(sub)?.members ?? [])")
+        check(h.layout.order == ["lone2", "y"], "each tile shows once, an ungrouped one in its place in the order: \(h.layout.order)")
+        var placedFirst = h.layout
+        placedFirst.update(work) { $0.members.append("n3") }
+        placedFirst.update(sub) { $0.members.append("o3") }
+        placedFirst.carryOn("n3", from: ["o3"])
+        check(placedFirst.group(of: "n3") == work && placedFirst.group(of: "o3") == nil,
+              "a tile already in a group stays there, and the earlier session leaves the layout")
+        var unknown = placedFirst
+        unknown.carryOn("n4", from: ["never-placed"])
+        check(unknown == placedFirst, "an earlier session the layout never held changes nothing")
         let old = #"{"groups":[{"id":"\#(UUID().uuidString)","name":"Old","members":["x"],"collapsed":false}],"order":["y"]}"#
         let decoded = try? JSONDecoder().decode(Layout.self, from: Data(old.utf8))
         check(decoded?.groups.first?.name == "Old" && decoded?.groups.first?.subgroups.isEmpty == true, "old layout decodes")

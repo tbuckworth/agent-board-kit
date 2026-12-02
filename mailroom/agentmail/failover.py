@@ -400,12 +400,31 @@ def spent(snap, s, model, now):
     one judged from the older reading that stands in for a failed read (stale): its windows may have reset since.
     {"windows": "weekly" (or "5-hour and weekly"), "resets_at": the latest of their resets, None when none is known}
     or None."""
-    snap = snap or {}
-    if snap.get("stale") or usage.assess(snap, s, model, now)["status"] != "out":
+    if fresh_status(snap, s, model, now) != "out":
         return None
     gone = usage.used_up(snap, model)
     last = last_to_reset(gone)
     return {"windows": " and ".join(w["name"] for w in gone), "resets_at": last["resets_at"] if last else None}
+
+
+def fresh_status(snap, s, model, now):
+    """usage.assess's status of a login's usage snapshot for `model` ("unknown" for a failed or missing read), or None
+    for the older reading that stands in for a failed read (stale): its windows may have reset since."""
+    snap = snap or {}
+    return None if snap.get("stale") else usage.assess(snap, s, model, now)["status"]
+
+
+def reset_early(entry, snaps, s, now):
+    """Whether the first login (and model) an agent was moved off has reset before the time recorded for it: it read
+    used up for its model ("out") in a fresh reading when the agent left (record's "left_used_up"), and a fresh
+    reading has room now. Usage falls only when a
+    window resets, so this is a reset the recorded time did not foresee, such as one the owner bought mid-week, which
+    leaves the window's reset time as it was. A login that was not used up when the agent left (its limit came
+    before the reading showed it, or the windows do not show it) proves nothing by having room, not even when one
+    of its windows was low and has reset since: the agent waits for the recorded time, so that it cannot bounce back
+    onto the limit."""
+    return bool(entry.get("left_used_up")) and fresh_status(
+        snaps.get(usage.claude_target(entry["home"])), s, entry.get("home_model"), now) == "ok"
 
 
 def no_room(models, passed):
@@ -416,8 +435,9 @@ def no_room(models, passed):
 
 
 def decide(sessions, limits, snaps, state, cfg, now):
-    """-> (moves, notes). moves: [{"session", "to", "model", "from_model", "reason", "prompt", "resets_at", "idle"}],
-    "idle" true for every move but a limit's (pace). notes: [(session id, key, text, status-log event or None)], each
+    """-> (moves, notes). moves: [{"session", "to", "model", "from_model", "reason", "prompt", "resets_at",
+    "left_used_up", "idle"}], "idle" true for every move but a limit's (pace); "left_used_up" whether the login it
+    leaves was used up for its model in a fresh reading (fresh_status "out"), for record and reset_early. notes: [(session id, key, text, status-log event or None)], each
     a wait to log once: act keeps the key as the session's "stuck_until", and a note whose key is already there is
     not made again. Its event is "limit-wait" for an agent its limit stopped, and None for an idle one that stays on
     a used-up login: it has hit no limit, so the status log (and the board) must not show it stopped.
@@ -429,7 +449,8 @@ def decide(sessions, limits, snaps, state, cfg, now):
     idle, no dialog, for idle_seconds), with switch_back on, goes up to a better place with headroom once what moved
     it off its first place (a limit, or a used-up window) has reset; failing that, off a login used up for its model
     (spent), whose extra usage it would bill ("rebalance") or not ("spent"), as a limit would move it but only where
-    there is headroom, with the window's reset recorded so that it comes back after it (record) and not before."""
+    there is headroom, with the window's reset recorded so that it comes back after it (record) and not before,
+    unless the login resets early (reset_early)."""
     f = settings(cfg)
     s = usage.settings(cfg)
     moves, notes = [], []
@@ -449,6 +470,7 @@ def decide(sessions, limits, snaps, state, cfg, now):
             """A move to (to, to_model); `limit` is why its limit moves it (its prompt says so), None for none."""
             changed = to_model if to_model != model else None
             return {"session": sess, "to": to, "model": changed, "from_model": model, "resets_at": resets_at,
+                    "left_used_up": fresh_status(snaps.get(usage.claude_target(cur)), s, model, now) == "out",
                     "reason": reason + (" (model %s)" % changed if changed else ""), "idle": limit is None,
                     "prompt": None if limit is None else LIMIT_PROMPT.format(src=cur, dst=where(to, changed),
                                                                              why=limit)}
@@ -489,7 +511,9 @@ def decide(sessions, limits, snaps, state, cfg, now):
             now - (sess.get("updated_at") or now) >= f["idle_seconds"]
         if not (f["switch_back"] and idle):
             continue
-        if now >= (entry.get("resets_at") or 0):   # what moved it off its first place (limit, used-up window) has reset
+        # what moved it off its first place (a limit, a used-up window) has reset: its recorded time has passed, or
+        # the first login was used up when it left and has room now (reset_early)
+        if now >= (entry.get("resets_at") or 0) or reset_early(entry, snaps, s, now):
             if "switched_at" in entry:   # switched by hand, the owner's choice: back only where failover took it from
                 ok = home and not accounts.manual(accounts.account(s, home)) and usage.assess(
                     snaps.get(usage.claude_target(home)) or {"windows": []}, s, home_model, now)["status"] == "ok"
@@ -507,7 +531,7 @@ def decide(sessions, limits, snaps, state, cfg, now):
             continue
         # its next turn would stop on the limit, or bill the login's extra usage: it goes now, as the limit would move
         # it, but only where there is headroom, and with the window's reset, so that it comes back after that (record)
-        # and not before
+        # and not before, unless the login resets early (reset_early)
         bills = bills_extra(snap, s, model, now)
         state_now = "%s (%s window%s used up, resets %s)" % (
             "bills extra usage" if bills else "has no headroom", gone["windows"],
@@ -543,7 +567,8 @@ def pace(moves, f):
 def record(state, move, now):
     """The state after a successful move. `home` and `home_model` are the login and model the agent was first moved
     off; `resets_at` is when what moved it off them resets: the limit, or for an idle agent the used-up window of
-    that login (decide, spent). Until then it is not moved up, so it cannot come straight back."""
+    that login (decide, spent), with "left_used_up", whether that login was used up as it left (decide). Until then it is
+    not moved up, so it cannot come straight back, unless the login resets early (reset_early)."""
     st = copy.deepcopy(state or {})
     sid = move["session"]["id"]
     src, src_model = move["session"].get("account"), move.get("from_model")
@@ -556,9 +581,11 @@ def record(state, move, now):
     entry["name"] = move["session"].get("name") or ""
     if move.get("resets_at") and (src, src_model) == (entry["home"], entry["home_model"]):
         entry["resets_at"] = move["resets_at"]
+        entry["left_used_up"] = move["left_used_up"]
     entry["moves"] = recent_moves(entry, now, 86400) + [[now, src, move["to"], move["reason"]]]
     if (entry["home"], entry["home_model"]) == (move["to"], entry["model"]):
         entry.pop("resets_at", None)
+        entry.pop("left_used_up", None)
     return st
 
 

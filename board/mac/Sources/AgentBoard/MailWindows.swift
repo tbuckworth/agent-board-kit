@@ -259,6 +259,9 @@ enum PopoutTest {
                 check(tWin.title == Fmt.leftToRight("Loader cache: two choices before I merge"),
                       "titled with the subject, as the list shows it: \(tWin.title)")
                 check(tWeb !== MailWeb.view, "with a web view of its own")
+                check(Renderer.wait(3, step: 0.01, until: {
+                    desktop.asked("mail_plan").contains { $0["thread"] as? String == "T" && $0["key"] as? String == "s21" }
+                }), "the normal thread view asks for its selected message's exact plan")
                 check(Renderer.widgetsDrawn(tWeb, want: 2, within: 10) == 2, "its options drawn")
                 check(Renderer.wait(3, step: 0.01, until: { marks("T") == ["read 21"] }),
                       "T marked read once, after its second on screen, up to its newest: \(marks("T"))")
@@ -270,6 +273,9 @@ enum PopoutTest {
                     return stop("U was not shown in a window of its own")
                 }
                 check(mail.selected == "T" && windows.windows.count == 2, "U in a window of its own, the tab's T still open")
+                check(Renderer.wait(3, step: 0.01, until: {
+                    desktop.asked("mail_plan").contains { $0["thread"] as? String == "U" && $0["key"] as? String == "s30" }
+                }), "a sibling window asks for its own sender's plan")
                 check(uWin.orderedIndex < tWin.orderedIndex, "U's window in front of T's")
                 click(spot, in: tab, count: 1)
                 click(spot, in: tab, count: 2)

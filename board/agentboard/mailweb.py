@@ -91,7 +91,7 @@ PAGES = {"/": (WEB / "index.html", "text/html; charset=utf-8"),
          "/manifest.webmanifest": (MANIFEST, "application/manifest+json"),
          **manifest_icons()}
 # with a session alone; the STEP_UP actions need the passkey again too, and mail_fast does not (it carries no words)
-MAIL_ACTIONS = ("mail_list", "mail_show", "mail_mark", "mail_fast")
+MAIL_ACTIONS = ("mail_list", "mail_show", "mail_plan", "mail_mark", "mail_fast")
 # the drafts (maildrafts.py), with a session alone, as marks: a draft reaches no agent until a reply sends it, which
 # needs the passkey. Each change says it came from the phone (DRAFT_DEVICE), whatever the request says.
 DRAFT_ACTIONS = ("draft_list", "draft_get", "draft_put", "draft_discard", "draft_restore", "draft_file_add")
@@ -788,7 +788,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._json(200, {"ok": True}, (self._set_cookie("", 0),))
 
     def api_mail(self, req, device):
-        """mail_list, mail_show, mail_mark and mail_fast, and the drafts' actions, as the board's actions do them; a
+        """The MAIL_ACTIONS and drafts' actions, as the board's actions do them; a
         draft's change from DRAFT_DEVICE."""
         self._session(device)
         g = self.server.guard

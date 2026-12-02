@@ -93,12 +93,24 @@
   <p id="researchernote" class="modenote" role="status" hidden></p>
   <div id="progress" class="progress" hidden></div>
   <p id="threaderror" class="error" hidden></p>
+  <div class="threadcontent">
   <div class="docwrap">
     <iframe id="doc" title="The thread" sandbox="allow-popups allow-popups-to-escape-sandbox"></iframe>
     <div id="docload" class="docload" hidden>
       <h1 id="docsubject"></h1>
       <div class="bar"></div><div class="bar"></div><div class="bar short"></div>
     </div>
+  </div>
+  <details id="planview" class="planview">
+    <summary><strong>Latest plan</strong><span id="planlabel">Checking…</span></summary>
+    <div class="planbody">
+      <label for="planmessage">Plan for the sender of</label>
+      <select id="planmessage" aria-label="Message whose sender's plan is shown"></select>
+      <p id="planmeta" class="planmeta"></p>
+      <p id="plannote" role="status"></p>
+      <ol id="plansteps" class="plansteps"></ol>
+    </div>
+  </details>
   </div>
   <button id="extrasbutton" class="extrasbutton" hidden><svg class="icon"><use href="#i-extras"/></svg><span id="extraslabel"></span></button>
   <button id="replybutton" class="fab"><svg class="icon"><use href="#i-reply"/></svg><span id="replylabel">Reply</span></button>
@@ -130,7 +142,6 @@
   <div class="grab"></div>
   <div class="sheethead"><h2 id="replyto">Reply</h2><button class="icon-button sheetclose" aria-label="Close, keeping the draft"><svg class="icon"><use href="#i-close"/></svg></button></div>
   <div id="answers" class="answers" hidden></div>
-  <p id="answersmore" class="more" hidden>More below: scroll to the end to send.</p>
   <textarea id="text" rows="4" placeholder="Reply to the agent" autocomplete="off"></textarea>
   <ul id="files"></ul>
   <p id="held" class="status" hidden></p>

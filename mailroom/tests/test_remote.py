@@ -443,7 +443,7 @@ class Transport(Base):
 
     def test_only_configured_peer_and_stdin_payload(self):
         payload={'op':'search','queries':['$(touch /tmp/forbidden)']}
-        with patch.object(subprocess,'run',return_value=Mock(returncode=0,stdout=json.dumps({'protocol':1,'ok':True,'result':{}}))) as run:
+        with patch.object(subprocess,'run',return_value=Mock(returncode=0,stdout=json.dumps({'protocol':1,'ok':True,'result':{}}),stderr='')) as run:
             remote.call(CFG,'mac',payload)
         cmd=run.call_args.args[0]
         self.assertNotIn('$(touch /tmp/forbidden)',' '.join(cmd))
@@ -451,7 +451,7 @@ class Transport(Base):
         self.assertEqual(json.loads(run.call_args.kwargs['input'])['queries'],payload['queries'])
         with self.assertRaises(remote.RemoteError): remote.call(CFG,'unconfigured',payload)
         self.assertEqual(cmd[-2:],['mac','~/.local/bin/agent-mail rpc'])
-        with patch.object(subprocess,'run',return_value=Mock(returncode=0,stdout=json.dumps({'protocol':1,'ok':True,'result':{}}))) as run:
+        with patch.object(subprocess,'run',return_value=Mock(returncode=0,stdout=json.dumps({'protocol':1,'ok':True,'result':{}}),stderr='')) as run:
             remote.call(dict(CFG,remote_command='/opt/mail/bin/agent-mail rpc'),'mac',payload)
         self.assertEqual(run.call_args.args[0][-1],'/opt/mail/bin/agent-mail rpc')
 

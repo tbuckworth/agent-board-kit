@@ -55,24 +55,26 @@ def this_session(cfg, spec, cli_hint):
 
 
 def actor(cfg, a):
+    """(who the command is for, as groups.member names it, and the {cli, id} of its session, None for the owner)."""
     if a.as_owner:
         if not config.is_owner_alias(cfg, a.as_owner):
             die("--as takes only %s (or %s)" % (config.OWNER_ALIAS, cfg["owner_name"].lower()))
         cli.refuse_in_agent("agent-group", "--as " + a.as_owner, cfg["owner_name"])
         if a.session:
             die("--as and --session exclude each other")
-        return groups.member(cfg["host_id"], None)
+        return groups.member(cfg["host_id"], None), None
     sess = this_session(cfg, a.session, a.cli)
     if not sess.get("name"):
         die("this session has no name, and a group member is a name: name it first (/rename in Claude or Codex)")
-    return groups.member(cfg["host_id"], sess["name"])
+    return groups.member(cfg["host_id"], sess["name"]), groupcmd.session_of(sess)
 
 
-def execute(cfg, who, action, args):
-    """Run the command here, or on the central mailroom from a machine with config mail_proxy."""
+def execute(cfg, who, action, args, session):
+    """Run the command here, or on the central mailroom from a machine with config mail_proxy; session: the {cli, id}
+    of who's session, or None for the owner (groupcmd.run)."""
     if cfg.get("mail_proxy"):
-        return groupcmd.proxy(cfg, who, action, args)
-    return groupcmd.run(cfg, who, action, args)
+        return groupcmd.proxy(cfg, who, action, args, session)
+    return groupcmd.run(cfg, who, action, args, session)
 
 
 def arguments(a):
@@ -127,7 +129,7 @@ def cmd_hook(cfg, a):
         if code or not sess["name"] or not groups.take_flag(sess["name"]):
             return 0
         name = sess["name"]
-        text = execute(cfg, groups.member(cfg["host_id"], name), "notices", {})
+        text = execute(cfg, groups.member(cfg["host_id"], name), "notices", {}, groupcmd.session_of(sess))
         if text:
             print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": text}}))
     except Exception as e:  # noqa: BLE001 - the agent's prompt must go through; the error is recorded instead
@@ -208,9 +210,9 @@ def main(argv=None):
         return cmd_hook(cfg, a)
     action = "hide" if a.cmd in ("hide", "unhide") else a.cmd
     args = arguments(a)
-    who = for_mail(cfg, a, args) if a.cmd == "new" and a.for_mail is not None else actor(cfg, a)
+    who, session = (for_mail(cfg, a, args), None) if a.cmd == "new" and a.for_mail is not None else actor(cfg, a)
     try:
-        out = execute(cfg, who, action, args)
+        out = execute(cfg, who, action, args, session)
     except GroupError as e:
         die(str(e), e.code)
     except remote.RemoteError as e:

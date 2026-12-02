@@ -21,15 +21,17 @@ and this page links to them where it matters.
 setting away, all covered below):
 
 - **Your mail with agents:** ✓ the board's Mail tab (threads, search, snooze, undo, comments on text, options and
-  plots, files and screenshots, drafts kept on the Linux machine, pop-out windows); the Agent Mail phone app;
+  plots, files and screenshots, drafts kept on the Linux machine, pop-out windows, the sending agent's latest plan
+  beside each mail); the Agent Mail phone app;
   ✓ **fast mode** for quick back-and-forths; ✓ group **chats** with topics; ✓ **Sent** (what you asked for, and what
   agents say is done); Forward to anyone through your Gmail; Gmail itself, optional.
 - **Running agents:** ✓ the orchestrator (from the board, the phone or the to-do apps); ✓ one branch, worktree,
   tmux session and memory cap per agent, closed only once its work is landed; the **Researcher** switch (a public
   research-workflow plugin); **several Claude logins** with usage routing, **failover** when one runs out and a mail
   while agents bill extra usage; **Codex** agents; a **per-token login** through OpenRouter, with a spend meter;
-  ✓ switching an agent's login or model from its tile; ✓ restart-and-resume after OS updates; ✓ Claude Code and Codex
-  kept updated.
+  ✓ switching an agent's login or model from its tile, or between Claude Code and Codex, with its tile, group and
+  chats kept (also when it renames itself); ✓ restart-and-resume after OS updates; ✓ Claude Code and Codex kept
+  updated.
 - **Seeing what is going on:** ✓ tiles by state, with a notification when one turns red; ✓ **plan usage** and where
   it went, by group and agent; ✓ the **Time** page (where your time went); **meeting alerts**; ✓ free status notes and
   reports; ✓ security alerts on the Mac.

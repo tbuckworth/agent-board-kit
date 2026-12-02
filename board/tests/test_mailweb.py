@@ -51,8 +51,8 @@ import fixtures  # noqa: E402  (first: a scratch config with an example owner)
 import chrome  # noqa: E402
 import stand_ins  # noqa: E402
 from test_mail import LISTED, THREAD, AgentMail, MailTest, answer  # noqa: E402
-from agentboard import (actions, colours, groups, keyring, mailbox, maildrafts, mailweb, mailwebstate,  # noqa: E402
-                        sent, sources, webauthn)
+from agentboard import (actions, colours, groups, keyring, mailbox, maildrafts, mailplans, mailweb,  # noqa: E402
+                        mailwebstate, sent, sources, webauthn)
 
 OWNER = fixtures.OWNER                # the owner's address: their tailnet login in these tests
 DESK = "desk.tail1.ts.net"            # the desktop's tailnet name in these tests; `tailscale serve` passes it as Host
@@ -2092,6 +2092,7 @@ class AppTest(MailTest):
         self.calls, self.answered, boxes = [], [], {}    # answered: the lists answered; boxes: id -> its box now
         self.slow, self.mark_late, self.mark_fails = 0, 0, set()   # seconds a list, a mark takes; ops refused
         self.show_late, self.show_fails = {}, set()       # thread id -> seconds its mail_show takes; ids that fail
+        self.show_overrides = {}                         # synthetic mailbox documents for individual UI scenarios
         self.fast, self.fast_fails = {}, set()            # thread id -> its fast mode; ids fast mode is refused for
         self.fast_threadless = set()                      # ids whose fast mode answer names no thread
         self.researcher_owners, self.researcher_modes = {}, {}
@@ -2130,7 +2131,7 @@ class AppTest(MailTest):
                 time.sleep(self.show_late.get(cmd[-1], 0))
                 if cmd[-1] in self.show_fails:
                     return 4, "", "agent-mail: thread %s could not be read" % cmd[-1]
-                shown = app_show(cmd[-1])
+                shown = self.show_overrides.get(cmd[-1]) or app_show(cmd[-1])
                 return answer(dict(shown, thread=with_modes(shown["thread"])))
             if args[0] == "researcher":
                 thread, on = args[-2], args[-1] == "on"
@@ -2171,6 +2172,9 @@ class AppTest(MailTest):
             return answer({"show": lambda: app_show(cmd[-1]), "mark": lambda: {"threads": [cmd[-1]]}}[args[0]]())
         self.guard, self.store, sock, self.keyring = serve_page(self, "localhost", mail)
         place_app_agents()
+        # Plan reads must never locate a real session's transcript while the mailbox is synthetic.
+        fixtures.enter(self, mock.patch.object(sources, "claude_logins", return_value=[]))
+        fixtures.enter(self, mock.patch.object(mailplans, "CACHE", sources.MAIL_DB.parent / "plans-cache"))
         self.token = self.store.new_session("cid", PHONE, time.time(), 1)    # None: the browser's own cookie
         proxy = serve_like_tailscale(self, sock, self.guard.host_port, lambda: self.token)
         self.guard.origin = self.base = "http://localhost:%d" % proxy.server_address[1]
@@ -2242,6 +2246,226 @@ class AppTest(MailTest):
         self.assertEqual(len(self.asked("list")), lists)                 # leaving a thread asks nothing again
         self.assertIn(["mark", "--op", "read", "--upto", "112", "--", APP_THREADS[12]["id"]], self.calls)
 
+    def test_latest_plan_uses_the_selected_sender_refreshes_and_fits_phone_and_wide_screens(self):
+        home = sources.MAIL_DB.parent / "plan-claude"
+        fixtures.enter(self, mock.patch.object(sources, "claude_logins", return_value=[("test", home)]))
+        sid, other = APP_SESSIONS[:2]
+        paths = [home / "projects" / "synthetic" / (s + ".jsonl") for s in (sid, other)]
+        steps = [{"content": "Inspect the saved workflow", "status": "completed"},
+                 {"content": "Compare the two methods", "status": "in_progress"},
+                 {"content": "Review the evidence", "status": "pending"},
+                 {"content": "Send the findings", "status": "pending"}]
+
+        def write_plan(path, session, items, at):
+            rows = fixtures.claude_todos(session, items, at, "todo")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a") as f:
+                for row in rows:
+                    f.write(json.dumps(row) + "\n")
+        now = time.time()
+        write_plan(paths[0], sid, steps, now)
+        write_plan(paths[1], other, [{"content": "Other sender <script>literal text</script>", "status": "pending"}],
+                   now - 90000)
+        thread = APP_THREADS[0]["id"]
+        with sqlite3.connect(sources.MAIL_DB) as con:
+            con.execute("insert into sent(id,tag,thread_id) values(?,?,?)", (200, "tag1", thread))
+        shown = app_show(thread)
+        shown["thread"] = dict(shown["thread"], subject="Comparing two research methods", snippet="The comparison is underway.")
+        shown["messages"].insert(0, dict(shown["messages"][0], key="s200", **{"from": "agent1 (claude)"}))
+        shown["document"] = ('<!DOCTYPE html><html><head></head><body style="font:16px system-ui;padding:24px;'
+                             'color:#1f1f1f;background:#f6f8fc"><h1>Comparing two research methods</h1>'
+                             '<p>agent0 · Synthetic preview</p><h2>The comparison is underway</h2>'
+                             '<p>The saved workflow records the literature check as complete. I am comparing the '
+                             'methods before reviewing the evidence.</p><p>The checklist beside this message '
+                             'updates as the agent records its progress.</p><details id="s200"><summary>Earlier mail'
+                             '</summary></details><details id="s100" open><summary>Current mail</summary></details>'
+                             '</body></html>')
+        self.show_overrides[thread] = shown
+        p = self.page
+        p.go(self.base + "/")
+        self.listed()
+        p.tap('#threads li[data-id="%s"]' % thread)
+        p.wait("document.querySelectorAll('#plansteps li').length === 4")
+        p.wait("!document.querySelector('#threadview').getAnimations().length")
+        self.assertFalse(p.js("document.getElementById('planview').open"))
+        p.tap("#planview summary")
+        p.wait("document.querySelector('#planview').open")
+        self.assertEqual(p.js("Array.from(document.querySelectorAll('#plansteps li'), e => e.className)"),
+                         ["completed", "in_progress", "pending", "pending"])
+        self.assertEqual(p.js("getComputedStyle(document.querySelector('#plansteps .completed .steptext'))"
+                              ".textDecorationLine"), "line-through")
+        self.assertTrue(p.js("document.querySelector('#planmeta').textContent.includes('Updated')"))
+        self.assertTrue(p.js("document.querySelector('.docwrap').getBoundingClientRect().height > 300"))
+        self.assertTrue(p.js("document.body.scrollWidth === innerWidth"))
+        self.capture_plan("mail-plan", "phone", shown)
+        p.js("document.querySelector('#planmessage').value = 's200'; "
+             "document.querySelector('#planmessage').dispatchEvent(new Event('change'))")
+        p.wait("document.querySelectorAll('#plansteps li').length === 1")
+        self.assertIn("May be out of date", p.js("document.querySelector('#planmeta').textContent"))
+        self.assertIn("<script>literal text</script>", p.js("document.querySelector('#plansteps').textContent"))
+        self.assertEqual(p.js("document.querySelectorAll('#plansteps script').length"), 0)
+        p.js("document.querySelector('#planmessage').value = 's100'; "
+             "document.querySelector('#planmessage').dispatchEvent(new Event('change'))")
+        p.wait("document.querySelectorAll('#plansteps li').length === 4")
+        # The normal list poll refreshes the plan even though no new message arrived.
+        steps[1]["status"], steps[2]["status"] = "completed", "in_progress"
+        write_plan(paths[0], sid, steps, now + 1)
+        p.js("refreshList()")
+        p.wait("document.querySelectorAll('#plansteps .completed').length === 2")
+        # Clear and re-open at a wide viewport, through the same Mail UI.
+        self.back()
+        p.send("Emulation.setDeviceMetricsOverride", {"width": 1200, "height": 850, "deviceScaleFactor": 1,
+                                                      "mobile": False})
+        p.tap('#threads li[data-id="%s"]' % thread)
+        try:
+            p.wait("document.querySelector('#planview').open && document.querySelectorAll('#plansteps li').length === 4")
+        except chrome.ChromeError:
+            self.fail(p.js("JSON.stringify({open: document.querySelector('#planview').open, "
+                "steps: document.querySelector('#plansteps').textContent, selected: document.querySelector('#planmessage').value, "
+                "width: innerWidth, thread: state.openId, label: document.querySelector('#planlabel').textContent})"))
+        p.wait("!document.querySelector('#threadview').getAnimations().length")
+        self.assertTrue(p.js("document.querySelector('#planview').getBoundingClientRect().left >= "
+                             "document.querySelector('.docwrap').getBoundingClientRect().right"))
+        self.assertTrue(p.js("document.querySelector('#planview').getBoundingClientRect().right <= innerWidth"))
+        self.capture_plan("mail-plan", "wide", shown)
+        paths[0].unlink()
+        p.js("refreshList()")
+        p.wait("document.querySelector('#planlabel').textContent === 'Unavailable'")
+        self.assertEqual(p.js("document.querySelectorAll('#plansteps li').length"), 0)
+
+    def capture_plan(self, prefix, variant, shown):
+        """With AGENT_BOARD_PLAN_SHOTS, capture this page under prefix/variant filenames and mutate shown with its
+        real API plan. Writes/overwrites PNG, configuration and LIST/SHOW JSON artifacts in that output directory;
+        asks this synthetic test server's mail_plan API, never a live mailbox. Does nothing without the option.
+        I/O and Chrome protocol failures propagate as OSError/ChromeError.
+        """
+        shots = os.environ.get("AGENT_BOARD_PLAN_SHOTS")
+        if not shots:
+            return
+        out, p = Path(shots), self.page
+        out.mkdir(parents=True, exist_ok=True)
+        config_path = out / (prefix + "-config.json")
+        config = json.loads(config_path.read_text()) if config_path.exists() else {
+            "scenario": self._testMethodName, "synthetic": True, "viewports": {}}
+        config["viewports"][variant] = p.js("[innerWidth, innerHeight]")
+        config_path.write_text(json.dumps(config, indent=2))
+        (out / (prefix + "-" + variant + ".png")).write_bytes(base64.b64decode(p.send("Page.captureScreenshot")["data"]))
+        key = p.js("document.querySelector('#planmessage').value")
+        shown["plans"] = {key: p.js("api('mail_plan', {thread: %s, key: %s}).then(r => r.plan)" %
+                                    (json.dumps(shown["thread"]["id"]), json.dumps(key)))}
+        (out / (prefix + "-list.json")).write_text(json.dumps({"threads": [shown["thread"]],
+            "counts": {"inbox": 1, "unread": int(shown["thread"]["unread"]), "snoozed": 0}}))
+        (out / (prefix + "-show.json")).write_text(json.dumps(shown))
+
+    def test_researcher_plan_heading_records_render_checked_and_reopened_steps(self):
+        root = sources.MAIL_DB.parent / "research-plan"
+        state = (Path(__file__).parent / "data/researcher-progress.md").read_text()
+        titles = ["Clarify the comparison", "Check the literature", "Assess novelty", "Define criteria",
+                  "Revise decomposition", "Challenge the methods", "Prepare the decision", "Record approval",
+                  "Run experiments", "Audit retained evidence", "Write the report"]
+        run, _, config, handoff = fixtures.researcher_run(root, "synthetic-run", state, titles)
+        fixtures.enter(self, mock.patch.object(mailplans, "CONFIG", config))
+        home = root / "claude"
+        fixtures.enter(self, mock.patch.object(sources, "claude_logins", return_value=[("test", home)]))
+        fixtures.write_jsonl(home / "projects/test" / (APP_SESSIONS[0] + ".jsonl"), [
+            {"type": "user", "sessionId": APP_SESSIONS[0], "message": {"content": handoff}}])
+        thread = APP_THREADS[0]["id"]
+        shown = app_show(thread)
+        shown["thread"] = dict(shown["thread"], subject="Evidence audit after a fail-fast result")
+        shown["document"] = ('<!DOCTYPE html><html><head></head><body style="font:16px system-ui;padding:24px;'
+            'background:#f6f8fc"><h1>Evidence audit after a fail-fast result</h1><p>Synthetic Researcher run</p>'
+            '<details id="s100" open><summary>Research update</summary><p>The methods passed a second challenge. '
+            'Experiment E1 met the fail-fast stopping rule. The audit is reopened to check the retained evidence.</p>'
+            '<p>The plan records completed steps without treating unrecorded approval steps as complete.</p>'
+            '</details></body></html>')
+        self.show_overrides[thread] = shown
+        self.render_researcher_plan(shown, "researcher-plan", 5, 5, "Audit retained evidence")
+        with (run / "state.md").open("a") as f:
+            f.write("\n## Step 6 complete — return to decomposition\n")
+        self.page.js("refreshList()")
+        self.page.wait("document.querySelectorAll('#plansteps .completed').length === 2")
+        self.assertIn("Revise decomposition", self.page.js("document.querySelector('#plansteps .in_progress').textContent"))
+
+    def test_researcher_plan_uses_recorded_experiment_order_and_finished_inconclusive_results(self):
+        root = sources.MAIL_DB.parent / "research-experiments"
+        state = "---\nrun_id: synthetic-methods\ncurrent_step: 9\nstatus: experiments_running\n---\n"
+        run, _, config, handoff = fixtures.researcher_run(root, "synthetic-methods", state, ["Generic workflow"])
+        fixtures.researcher_experiments(run)
+        fixtures.enter(self, mock.patch.object(mailplans, "CONFIG", config))
+        home = root / "claude"
+        fixtures.enter(self, mock.patch.object(sources, "claude_logins", return_value=[("test", home)]))
+        fixtures.write_jsonl(home / "projects/test" / (APP_SESSIONS[0] + ".jsonl"), [
+            {"type": "user", "sessionId": APP_SESSIONS[0], "message": {"content": handoff}}])
+        shown = app_show(APP_THREADS[0]["id"])
+        shown["thread"] = dict(shown["thread"], subject="Recorded experiment plan")
+        shown["document"] = ('<!DOCTYPE html><html><head></head><body style="font:16px system-ui;padding:24px">'
+            '<h1>Recorded experiment plan</h1><p>Synthetic Researcher run</p><details id="s100" open>'
+            '<summary>Measurement update</summary><p>The calibration and comparison measurements finished. '
+            'The comparison was inconclusive. The control repeat is running; confirmation remains planned.</p>'
+            '</details></body></html>')
+        self.render_researcher_plan(shown, "researcher-experiments", 2, 0, "Repeat with a control")
+        (run / "experiments/exp-f01/results.md").write_text("**Verdict**: INCONCLUSIVE\n")
+        (run / "experiments/exp-004/started").touch()
+        self.page.js("refreshList()")
+        self.page.wait("document.querySelectorAll('#plansteps .completed').length === 3")
+        self.assertIn("Confirm on held-out data", self.page.js("document.querySelector('#plansteps .in_progress').textContent"))
+
+    def render_researcher_plan(self, shown, prefix, completed, unknown, current):
+        """Exercise the normal phone/wide Mail UI for this synthetic SHOW response, capturing optional artifacts.
+        Checks statuses/placement and leaves the wide plan open. With AGENT_BOARD_PLAN_SHOTS, capture_plan mutates
+        shown with its API plan and writes screenshot/config/SHOW files there. Browser/I/O/assertion failures propagate.
+        """
+        thread, p = shown["thread"]["id"], self.page
+        self.show_overrides[thread] = shown
+        p.go(self.base + "/")
+        self.listed()
+        p.tap('#threads li[data-id="%s"]' % thread)
+        try:
+            p.wait("document.querySelectorAll('#plansteps .completed').length === %d" % completed)
+        except chrome.ChromeError:
+            self.fail(p.js("JSON.stringify({label: document.querySelector('#planlabel').textContent, "
+                          "note: document.querySelector('#plannote').textContent, "
+                          "error: document.querySelector('#threaderror').textContent, "
+                          "steps: document.querySelector('#plansteps').textContent})"))
+        p.wait("!document.querySelector('#threadview').getAnimations().length")
+        p.tap("#planview summary")
+        p.wait("document.querySelector('#planview').open")
+        if current is None:
+            self.assertEqual(p.js("document.querySelectorAll('#plansteps .in_progress').length"), 0)
+        else:
+            self.assertIn(current, p.js("document.querySelector('#plansteps .in_progress').textContent"))
+        self.assertEqual(p.js("document.querySelectorAll('#plansteps .unknown').length"), unknown)
+        self.capture_plan(prefix, "phone", shown)
+        self.back()
+        p.send("Emulation.setDeviceMetricsOverride", {"width": 1200, "height": 850, "deviceScaleFactor": 1, "mobile": False})
+        p.tap('#threads li[data-id="%s"]' % thread)
+        p.wait("document.querySelector('#planview').open && !document.querySelector('#threadview').getAnimations().length")
+        self.assertTrue(p.js("document.querySelector('#replybutton').getBoundingClientRect().right <= "
+                             "document.querySelector('#planview').getBoundingClientRect().left"))
+        self.capture_plan(prefix, "wide", shown)
+        if current is not None:
+            p.js("document.querySelector('#plansteps .in_progress').scrollIntoView({block: 'center'})")
+        self.capture_plan(prefix, "wide-current", shown)
+
+    def test_researcher_plan_state_records_show_completed_and_not_run_without_active_work(self):
+        root = sources.MAIL_DB.parent / "research-state"
+        state = (Path(__file__).parent / "data/researcher-state-plan.md").read_text()
+        _, _, config, handoff = fixtures.researcher_run(root, "run-1", state, ["Generic workflow"])
+        fixtures.enter(self, mock.patch.object(mailplans, "CONFIG", config))
+        home = root / "claude"
+        fixtures.enter(self, mock.patch.object(sources, "claude_logins", return_value=[("test", home)]))
+        fixtures.write_jsonl(home / "projects/test" / (APP_SESSIONS[0] + ".jsonl"), [
+            {"type": "user", "sessionId": APP_SESSIONS[0], "message": {"content": handoff}}])
+        shown = app_show(APP_THREADS[0]["id"])
+        shown["thread"] = dict(shown["thread"], subject="Completed Researcher run")
+        shown["document"] = ('<!DOCTYPE html><html><head></head><body style="font:16px system-ui;padding:24px">'
+            '<h1>Completed Researcher run</h1><p>Synthetic example</p><details id="s100" open>'
+            '<summary>Finished measurement</summary><p>Calibration finished with an inconclusive answer. '
+            'The stopping rule ended this run, so the remaining experiments were not run.</p></details></body></html>')
+        self.render_researcher_plan(shown, "researcher-closed", 1, 0, None)
+        self.assertEqual(self.page.js("document.querySelectorAll('#plansteps .not_run').length"), 3)
+        self.assertIn("Not run", self.page.js("document.querySelector('#plansteps .not_run').textContent"))
+
     def test_a_reload_while_a_thread_is_open_lands_on_the_list(self):
         p = self.page
         p.go(self.base + "/")
@@ -2264,6 +2488,50 @@ class AppTest(MailTest):
         self.open(1)
         self.back()
         self.assertEqual(self.asked("list") + self.asked("show"), [])
+
+    def test_rename_refreshes_an_open_message_without_new_mail(self):
+        row = APP_THREADS[2]
+        fixtures.enter(self, mock.patch.dict(row))
+        thread = row["id"]
+
+        def senders(names):
+            row.update(agents=list(dict.fromkeys(names)), sender_names=names)
+            shown = app_show(thread)
+            shown["messages"] = [dict(shown["messages"][0], key="s%d" % i, **{"from": name})
+                                 for i, name in enumerate(names, 1)]
+            shown["document"] = "<html><head></head><body><h1>%s</h1>%s</body></html>" % (
+                row["subject"], "".join("<p>From %s</p>" % name for name in names))
+            self.show_overrides[thread] = shown
+
+        senders(["Ada", "Bea", "Ada"])
+        self.page.go(self.base + "/")
+        self.assertTrue(self.listed())
+        self.open(2)
+        reply = "document.querySelector('#replyto').textContent"
+        self.assertEqual(self.page.js(reply), "Reply to Ada")
+        for name in ("Bea", "Clio"):
+            # The first rename changes a message header while the list of distinct labels stays Ada, Bea.
+            senders(["Ada", "Bea", name])
+            self.page.js("refreshList()")
+            self.page.wait(reply + " === " + json.dumps("Reply to " + name))
+            self.assertIn("<p>From %s</p></body>" % name, self.page.js("document.querySelector('#doc').srcdoc"))
+        self.calls.clear()
+        self.page.js("refreshList()")
+        self.assertFalse(any(c[-1] == thread for c in self.asked("show")))
+        # A different device archives the open thread. Its row can no longer vouch for the cached headers.
+        senders(["Ada", "Bea", "Dana"])
+        self.page.js("api('mail_mark', {op: 'archive', threads: [state.openId], upto: state.shown.thread.newest})")
+        self.page.js("refreshList()")
+        self.page.wait(reply + " === 'Reply to Dana'")
+
+    def test_unlisted_mail_stays_cached_on_an_older_mailroom(self):
+        self.page.go(self.base + "/")
+        self.assertTrue(self.listed())
+        self.open(2)
+        self.page.js("api('mail_mark', {op: 'archive', threads: [state.openId], upto: state.shown.thread.newest})")
+        self.calls.clear()
+        self.page.js("refreshList().then(() => fetching.get(state.openId)?.promise)")
+        self.assertFalse(any(c[-1] == APP_THREADS[2]["id"] for c in self.asked("show")))
 
     def test_the_manifest_is_linked_valid_and_installable_without_a_service_worker(self):
         p = self.page
@@ -2886,11 +3154,10 @@ class AppTest(MailTest):
         time.sleep(SAVE_SECONDS)
         self.assertIsNone(self.on_desk(15))
 
-    def test_send_waits_until_answers_taller_than_their_room_are_scrolled_to_their_end(self):
-        # as on the Mac (ComposeBox.unseen): nothing in the answers is sent unread
+    def test_send_goes_with_answers_taller_than_their_room_not_scrolled_through(self):
+        # as on the Mac (ComposeBox.canSend): answers that overflow their room hold nothing back
         p = self.page
-        p.go(self.base + "/")
-        self.assertTrue(self.listed())
+        self.enrolled()
         self.open(12)
         p.tap("#extrasbutton")
         self.settled("#extrasheet")
@@ -2900,24 +3167,12 @@ class AppTest(MailTest):
         p.wait("document.getElementById('scrim').hidden")
         p.tap("#replybutton")
         self.settled("#reply")
-        waits = "[document.getElementById('send').disabled, !document.getElementById('answersmore').hidden]"
-        self.assertEqual(p.js(waits), [True, True])
-        scroll = "(() => { const a = document.getElementById('answers'); a.scrollTop = a.scrollHeight; })()"
-        p.js(scroll)
-        p.wait("!document.getElementById('send').disabled")
-        self.assertEqual(p.js(waits), [False, False])
-        p.tap("#reply .sheetclose")
-        p.wait("document.getElementById('scrim').hidden")
-        p.tap("#extrasbutton")
-        self.settled("#extrasheet")
-        p.tap(self.card("s112-1", 8))                               # the agent's words in them change: read again
-        p.tap("#extrasheet .sheetclose")
-        p.wait("document.getElementById('scrim').hidden")
-        p.tap("#replybutton")
-        self.settled("#reply")
-        self.assertEqual(p.js(waits), [True, True])
-        p.js(scroll)
-        p.wait("!document.getElementById('send').disabled")
+        answers = ("(() => { const a = document.getElementById('answers'); "
+                   "return [a.scrollTop, a.scrollHeight > a.clientHeight]; })()")
+        self.assertEqual(p.js(answers), [0, True])                     # taller than their room, and not scrolled
+        self.assertFalse(p.js("document.getElementById('send').disabled"))
+        p.tap("#send")
+        p.wait("document.getElementById('snacktext').textContent.startsWith('Reply sending')")
 
     def test_an_option_from_a_thread_left_behind_puts_nothing_in_another_s_reply(self):
         p = self.page

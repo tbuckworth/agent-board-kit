@@ -39,6 +39,7 @@ struct MailboxThread: Decodable, Identifiable, Equatable {
     var id: String
     var subject: String
     var agents: [String]          // who wrote in it, in order of their first message
+    var senderNames: [String]?    // one label per sender identity, including agents with the same display name
     var snippet: String           // the start of its newest message
     var last: Double              // its newest message, or when it woke from a snooze: the list's order
     var count: Int                // messages, both ways
@@ -379,10 +380,11 @@ enum MailRules {
     /// A reply of the owner's still on its way: the open thread is read again on each poll until it has arrived.
     static func pending(_ m: MailboxMessage) -> Bool { m.mine && (m.status == "sending" || m.status == "queued") }
 
-    /// Whether the list's row for a thread is newer than an answer about it: a message more, or woken from a snooze.
+    /// A new message, a thread waking from snooze or a renamed sender can make the document stale.
     static func behind(_ shown: MailShow, row: MailboxThread?) -> Bool {
         guard let r = row else { return false }
-        return r.last != shown.thread.last || r.count != shown.thread.count
+        let old = shown.thread
+        return r.last != old.last || r.count != old.count || (r.senderNames ?? r.agents) != (old.senderNames ?? old.agents)
     }
 
     /// Whether the open thread must be read again: the list says it has changed, or a reply of the owner's is on its way.
@@ -651,8 +653,8 @@ enum MailFmt {
 
 /// The Mail tab's state, kept while the tab is away so a draft or the open thread survives a look at the board, and
 /// that of the threads popped out into windows of their own (`popouts`, which MailWindows follows). It polls the list
-/// every 15 s while the tab and the window are on screen, or a thread has a window, and reads a thread being read
-/// again only when the list shows that it changed or a reply of the owner's in it is still on its way. Threads it has read
+/// every 15 s while the tab or a thread window is visible. Open threads refresh on document changes, during reply
+/// delivery, or to check sender names and Researcher outside the list. Threads it has read
 /// are kept (MailCache), and the `ahead` threads on each side of the open one (or the top ones, with none open) are
 /// read before they are asked for, so stepping through the list shows each at once. A thread read in the tab and in
 /// its window at once is read from the desktop once for both, and has one draft (MailDrafts), which both reply boxes
@@ -746,6 +748,11 @@ final class MailModel: ObservableObject {
 
     private let call: Call
     private let upload: Upload
+
+    /// A plan uses the same validated desktop action path as the rest of Mail.
+    func readPlan(_ req: [String: Any], done: @escaping @MainActor ([String: Any]?, String?) -> Void) {
+        call(req, done)
+    }
     private let ahead: Int
     private let undoSeconds: TimeInterval
     private let readSeconds: TimeInterval
@@ -898,7 +905,7 @@ final class MailModel: ObservableObject {
                 "\(list.dropped.count) part\(list.dropped.count == 1 ? "" : "s") of the list not understood: \($0)"
             }
             if !self.researcherUnconfirmed.isEmpty { self.researcherUnconfirmed.subtract(list.threads.map(\.id)) }
-            // each thread being read whose answer the list shows out of date, in the tab or its window, read once
+            // A thread open in both the tab and its own window needs just one request.
             let answers = self.places.compactMap { self.reading($0) }.compactMap { r in r.shown?.thread.id == r.id ? r.shown : nil }
             var stale = Set<String>()
             for s in answers {
@@ -907,9 +914,9 @@ final class MailModel: ObservableObject {
                 if let row = row, row.researcher != s.thread.researcher {
                     self.changeRow(id) { self.withResearcher($0, row.researcher) }
                 }
-                if MailRules.stale(s, row: row)
-                    || (row == nil && self.fetching[id] == nil &&
-                        (s.thread.researcher != nil || self.researcherUnconfirmed.contains(id))) {
+                let checkUnlisted = s.thread.senderNames?.isEmpty == false || s.thread.researcher != nil
+                    || self.researcherUnconfirmed.contains(id)
+                if MailRules.stale(s, row: row) || (row == nil && self.fetching[id] == nil && checkUnlisted) {
                     stale.insert(id)
                 }
             }
@@ -2153,6 +2160,7 @@ struct MailThreadView: View {
     let web: MailWebView
     let host: () -> NSWindow?
     @Environment(\.zoom) private var z
+    @StateObject private var plan = MailPlanModel()
 
     var body: some View {
         let id = reading.id
@@ -2160,12 +2168,34 @@ struct MailThreadView: View {
             MailNotice(mail: mail)
             MailModeBar(mail: mail, id: id)
             bar
-            document
+            GeometryReader { geo in
+                if geo.size.width >= 720 * z {
+                    HStack(spacing: 0) {
+                        document.frame(maxWidth: .infinity, maxHeight: .infinity)
+                        Divider()
+                        MailPlanView(model: plan, compact: false)
+                    }
+                } else {
+                    VStack(spacing: 0) {
+                        MailPlanView(model: plan, compact: true)
+                        Divider()
+                        document.frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                }
+            }
             let mine = reading.shown?.thread.id == id ? reading.shown : nil
             let to = mine?.messages.last(where: { !$0.mine })?.from ?? mail.current(id)?.agents.last
             ReplyArea(mail: mail, id: id, draft: mail.draft(for: id), to: to, fast: mail.current(id)?.fast != nil,
                       replies: mine?.messages.filter { $0.mine && $0.status != nil } ?? [], host: host)
         }
+        .onAppear { refreshPlan() }
+        .onChange(of: [reading.id, reading.current ?? ""]) { _ in refreshPlan() }
+        .onChange(of: mail.now) { _ in refreshPlan() }
+    }
+
+    private func refreshPlan() {
+        let key = reading.shown?.thread.id == reading.id ? reading.current : nil
+        plan.refresh(thread: reading.id, key: key, call: mail.readPlan)
     }
 
     /// In a thread of several mails, the one being read (outlined in the document): "Mail 2 of 5 · its sender · its
@@ -2455,12 +2485,14 @@ enum MailTest {
         colours(check)
         edge(check)
         ahead(check)
+        renamedSenders(check)
         drafts(check)
         shared(check)
         answers(check)
         sharedCases(check)
         fast(check)
         researcher(check)
+        MailPlanTest.run(check)
         if fails.isEmpty { print("mail selftest: ok"); return 0 }
         fails.forEach { print("FAIL: " + $0) }
         return 1
@@ -2829,7 +2861,9 @@ enum MailTest {
         @MainActor func model(folder: URL, upload: @escaping MailModel.Upload, ahead: Int = 0,
                               undoSeconds: TimeInterval = MailModel.appUndoSeconds, drafts: DeskDrafts? = nil) -> MailModel {
             self.drafts = drafts
-            return MailModel(call: { [unowned self] request, done in
+            // The model holds its desk: one a test leaves polling (every 15 s while its tab is shown) may ask after the
+            // test is done with the desk. The desk holds the model's answers, which hold the model weakly: no cycle.
+            return MailModel(call: { request, done in
                 if let kept = self.drafts, (request["action"] as? String)?.hasPrefix("draft_") == true {
                     kept.asked.append(request)
                     kept.later { let (obj, err) = kept.answer(request); done(obj, err) }
@@ -3129,7 +3163,7 @@ enum MailTest {
         check(desk.waiting == ["mail_list"], "the list again after a refusal")
         desk.answer("mail_list", Desk.list([b, d]))
 
-        // the open thread is read again only when the list shows it changed, or a reply of the owner's is on its way
+        // A listed thread is read again when it changes or a reply of the owner's is on its way.
         mail.open("D")
         desk.answer("mail_show", Desk.show(d, [Desk.message("s20")]))
         mail.refresh()
@@ -4964,33 +4998,20 @@ enum MailTest {
         check([row.agents, row.subject, row.snippet].allSatisfy(readsInOrder),
               "the thread list shows who wrote, the subject and the snippet left to right: \(row)")
 
-        // the reply box shows each answer and quote whole, as sent: a long one makes it taller, past two lines; past
-        // the entries' height a line says there is more to scroll to
+        // the reply box shows each answer and quote whole, as sent: a long one makes it taller, past two lines
         let (longAnswer, shortAnswer) = (boxHeight(longAnswer: true), boxHeight(longAnswer: false))
         let (longQuote, shortQuote) = (boxHeight(longQuote: true), boxHeight(longQuote: false))
         check(longAnswer - shortAnswer > 45, "a long answer is shown whole: \(longAnswer) vs \(shortAnswer)")
         check(longQuote - shortQuote > 45, "a long quote is shown whole: \(longQuote) vs \(shortQuote)")
-        // entries taller than their room scroll, and a line under them says so: the box is taller than its text field
-        // and that room alone
+        // entries taller than their usual room together scroll there: the box is that room taller than its text field,
+        // and no more, so the mail above keeps its room; and Send (⌘↩) goes without their being scrolled through
+        let usual = ComposeBox<EmptyView>.usualEntries
         let overflowing = Draft(text: "", files: [], key: nil)
-        overflowing.addComment(message: "s5", at: 0, quote: String(repeating: "the 512 MB cache size ", count: 80))
+        for i in 0..<6 { overflowing.addComment(message: "s5", at: 100 * i, quote: "the 512 MB cache size, part \(i)") }
         let (over, none) = (boxHeight(overflowing), boxHeight(Draft(text: "", files: [], key: nil)))
-        check(over - none > ComposeBox<EmptyView>.maxEntries + 6 + 10 && longQuote - none < ComposeBox<EmptyView>.maxEntries,
-              "a line says there is more below, only when there is: \(over) and \(longQuote), over \(none)")
-        // and Send (⌘↩) waits until they have been scrolled to their end, again once the agent's words in them change,
-        // but not for the owner's own comment
-        let held = sendWaits(overflowing, then: { _ in })
-        let read = sendWaits(overflowing, then: { scrollEntries($0) })
-        let added = sendWaits(overflowing, then: {
-            scrollEntries($0)
-            overflowing.addComment(message: "s5", at: 900, quote: "and the 1 GB one")
-        })
-        let noted = sendWaits(overflowing, then: {
-            scrollEntries($0)
-            overflowing.note("Can we try 1 GB too?", on: overflowing.comments[0].id)
-        })
-        check(held && !read && added && !noted, "Send waits for the end of what overflows: \([held, read, added, noted])")
-        // in fast mode Return alone sends, as Send does, keypad Enter and ⌘↩ too, and nothing while Send waits; ⇧↩ and
+        check(over - none >= usual && over - none <= usual + 6 + 2, "many comments scroll in the usual room: \(over) over \(none)")
+        check(!sendWaits(overflowing), "Send goes with the answers and quotes not scrolled through")
+        // in fast mode Return alone sends, as Send does, keypad Enter and ⌘↩ too, and nothing while Send is off; ⇧↩ and
         // ⌥↩ make a new line; out of fast mode Return makes a new line
         let plainReturn = pressReturn("Ship it", returnSends: true, [])
         let enter = pressReturn("Ship it", returnSends: true, [], keyCode: 76)
@@ -5005,17 +5026,49 @@ enum MailTest {
               "fast mode: ⇧↩ and ⌥↩ make a new line: \([shift, option])")
         check(empty == (0, ""), "fast mode: Return in an empty box sends nothing: \(empty)")
         check(notFast.sent == 0 && notFast.text.contains("\n"), "out of fast mode Return makes a new line: \(notFast)")
-        // a quote of the most characters a comment takes (MailComments.maxQuote) fits the entries' room whole in the
-        // narrowest box: the window at its narrowest less the mail list and the divider beside it (SwiftUI's, 1 point),
-        // less the room round the box
+        // a quote of the most characters a comment takes (MailComments.maxQuote), taller than the usual room in the
+        // narrowest box, makes the room its height, so it is shown whole, at once; the narrowest box is the window at
+        // its narrowest less the mail list and the divider beside it (SwiftUI's, 1 point), less the room round the box
         let narrowest = BoardView.minWidth - MailListColumn.width - 1 - 2 * ReplyArea.padding
         let prose = String(repeating: "The loader keeps a 512 MB cache and evicts by LFU with ageing; the numbers below come "
                            + "from the overnight run on the shared box. ", count: 10)
         let fullest = Draft(text: "", files: [], key: nil)
         fullest.addComment(message: "s5", at: 0, quote: String(prose.prefix(MailComments.maxQuote)))
         let (fits, bare) = (boxHeight(fullest, width: narrowest), boxHeight(Draft(text: "", files: [], key: nil), width: narrowest))
-        check(fits - bare <= ComposeBox<EmptyView>.maxEntries + 6,
-              "a quote of \(MailComments.maxQuote) characters fits the narrowest box whole: \(fits) over \(bare)")
+        check(fits - bare > usual + 6 + 20 && fits - bare <= ComposeBox<EmptyView>.mostEntries + 6,
+              "a quote of \(MailComments.maxQuote) characters is shown whole in the narrowest box: \(fits) over \(bare)")
+        // but an answer taller than the most room scrolls there, so that Send stays in view
+        let longest = Draft(text: "", files: [], key: nil)
+        longest.pick(pick("s9-0", [0], String(repeating: "Which cache policy should the loader use, and why? ", count: 30),
+                          ["LFU with ageing"]), comment: false)
+        let tallest = boxHeight(longest)
+        let mostRoom = ComposeBox<EmptyView>.mostEntries
+        check(tallest - none >= mostRoom && tallest - none <= mostRoom + 6 + 2,
+              "an answer taller than the most room scrolls there: \(tallest) over \(none)")
+
+        // Minimise folds the box to one line saying what the draft holds, so the mail has the room, and ⌘↩ sends
+        // nothing meanwhile; the owner's comment keeps it folded, and a new comment, an answer or Reply opens it whole again
+        let folding = Draft(text: "Thanks, go ahead.\nAnd keep the logs.", files: [], key: nil)
+        for i in 0..<3 { folding.addComment(message: "s5", at: 100 * i, quote: "the 512 MB cache size, part \(i)") }
+        folding.pick(cache, comment: false)
+        let unfolded = boxHeight(folding)
+        folding.folded = true
+        let folded = boxHeight(folding)
+        check(folded < 30 && unfolded - folded > usual, "minimised, the box is one line: \(folded), whole \(unfolded)")
+        check(folding.summary == "Reply: 1 answer, 3 comments · Thanks, go ahead."
+              && Draft(text: " ", files: [], key: nil).summary == "Reply: empty", "the minimised line: \(folding.summary)")
+        check(sendWaits(folding), "minimised, ⌘↩ sends nothing")
+        folding.note("Can we try 1 GB too?", on: folding.comments[0].id)
+        let keptFolded = folding.folded
+        folding.addComment(message: "s5", at: 900, quote: "and the 1 GB one")
+        let byComment = !folding.folded
+        folding.folded = true
+        folding.pick(ship, comment: false)
+        let byAnswer = !folding.folded
+        folding.folded = true
+        folding.ask()
+        check(keptFolded && byComment && byAnswer && !folding.folded,
+              "a comment, an answer and Reply open the minimised box: \([keptFolded, byComment, byAnswer, !folding.folded])")
 
         // sending: the text above goes, and the draft holds still meanwhile; once the desktop has it, the draft is empty
         var sent: [[String: Any]] = []
@@ -5203,11 +5256,10 @@ enum MailTest {
         }
     }
 
-    /// Whether ⌘↩ in the box for `d` sends nothing after `then`, which Send would have sent.
-    static func sendWaits(_ d: Draft, then: (NSView) -> Void) -> Bool {
+    /// Whether ⌘↩ in the box for `d` sends nothing, which Send would have sent.
+    static func sendWaits(_ d: Draft) -> Bool {
         var sent = 0
         return withBox(d, send: { sent += 1 }) { win, host in
-            then(host)
             settle(host)
             _ = Renderer.wait(0.3, step: 0.05) { false }
             if let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command], timestamp: 0,
@@ -5239,15 +5291,42 @@ enum MailTest {
         }
     }
 
-    /// Scroll the box's answers and quotes (its scroll view that is not a text field's) to their end.
-    static func scrollEntries(_ view: NSView) {
-        for sv in Renderer.all(NSScrollView.self, in: view) where !(sv.documentView is NSTextView) {
-            guard let doc = sv.documentView else { continue }
-            let end = doc.isFlipped ? max(0, doc.frame.height - sv.contentView.bounds.height) : 0
-            sv.contentView.scroll(to: NSPoint(x: 0, y: end))
-            sv.reflectScrolledClipView(sv.contentView)
+    static func renamedSenders(_ check: (Bool, String) -> Void) {
+        let desk = Desk(), folder = MailDrafts.scratchFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let mail = desk.model(folder: folder, upload: { _, _ in })
+        var row = thread("A", newest: 3, count: 3, last: 30)
+        row["agents"] = ["Ada", "Bea"]
+        func poll() {
+            mail.refresh()
+            desk.answer("mail_list", Desk.list([row]))
         }
-        _ = Renderer.wait(0.3, step: 0.05) { false }
+        func answer(_ names: [String]) {
+            let messages = names.enumerated().map { i, name in
+                Desk.message("s\(i + 1)").merging(["from": name]) { $1 }
+            }
+            desk.answer("mail_show", thread: "A", Desk.show(row, messages))
+        }
+        row["sender_names"] = ["Ada", "Bea", "Ada"]
+        poll()
+        mail.open("A")
+        answer(["Ada", "Bea", "Ada"])
+        for name in ["Bea", "Clio"] {
+            let names = ["Ada", "Bea", name]
+            row["sender_names"] = names
+            if name == "Clio" { row["agents"] = names }
+            poll()
+            check(desk.shows == ["A"], "a sender renamed to \(name) refreshes the thread")
+            answer(names)
+            check(mail.shown?.messages.last?.from == name, "the last message shows its sender's new name")
+        }
+        poll()
+        check(desk.shows.isEmpty, "unchanged sender names reuse the document")
+        // The filter can lose the open thread when its sender renames.
+        mail.refresh()
+        desk.answer("mail_list", Desk.list([]))
+        check(desk.shows == ["A"], "check the headers of an open thread outside the list")
+        desk.problems.forEach { check(false, $0) }
     }
 
     /// Reading ahead, the kept threads, ← → and paging, with one thread read ahead on each side of the open one.

@@ -8,7 +8,9 @@ Codex -> Codex (model or effort): the same thread continues: `codex resume ID -m
 Claude Code <-> Codex: one CLI cannot continue the other's conversation, so this is a handoff. The new CLI starts in
   the same pane and folder with a brief pointing at a handoff file: the original brief and a condensed record of
   the conversation (messages and tool calls, no tool output). The mailroom's routing for the old session moves to
-  the new one, so replies to mail the agent sent still reach it.
+  the new one, so replies to mail the agent sent still reach it. Once the new session has appeared, record_succession
+  says in SUCCESSIONS that it carries on the old one, for whatever follows an agent by its session (the agent board,
+  and its group chats through successor); README.md, "Switching an agent", gives the line's format.
 
 An idle agent switches at once. A busy one (mid-turn) is switched only with force: its turn is cut off, and it is
 told it was interrupted and should carry on. Two kinds of agent can be switched: one in a tmux pane whose shell
@@ -280,6 +282,7 @@ def condense_codex(path):
 
 HANDOFF_DIR = config.HOME / ".local" / "state" / "agent-switch"
 HANDOFF_SUFFIX = "-handoff.md"
+SUCCESSIONS = HANDOFF_DIR / "successions.jsonl"   # which session carried on which (record_succession)
 # where a brief names a handoff record: a *-handoff.md file in a folder named like HANDOFF_DIR
 HANDOFF_REF = re.compile(r"(/\S+/%s/\S+%s)" % (re.escape(HANDOFF_DIR.name), re.escape(HANDOFF_SUFFIX)))
 
@@ -335,6 +338,30 @@ def handoff_text(st, src_desc, dst_desc, transcript_path, brief, lines, jobs, ow
 def write_handoff(name, text):
     return launch.write_private(HANDOFF_DIR, "%s-%d%s" % (re.sub(r"[^A-Za-z0-9._-]+", "-", name or "agent"),
                                                           int(time.time()), HANDOFF_SUFFIX), text)
+
+
+def record_succession(cfg, name, old, new):
+    """Append to SUCCESSIONS that session new carried on session old of agent name on this host (config host_id); old
+    and new are (cli, session id). HANDOFF_DIR exists by then: write_handoff made it, owner-only."""
+    jsonfile.append_line(SUCCESSIONS, {"at": time.time(), "host": cfg["host_id"], "name": name,
+                                       "from": {"cli": old[0], "id": old[1]}, "to": {"cli": new[0], "id": new[1]}},
+                         jsonfile.PRIVATE)
+
+
+def successor(host, cli, sid):
+    """(cli, session id) of the session that carries on session sid of cli on host now: the last of the handoffs that
+    SUCCESSIONS records one after another from it, or the session itself after none. Raises ValueError when they lead
+    back to a session passed already: a handoff always starts a new session, so only a damaged file does."""
+    carried = {(r["host"], r["from"]["cli"], r["from"]["id"]): (r["to"]["cli"], r["to"]["id"])
+               for r in jsonfile.read_lines(SUCCESSIONS)}
+    passed = set()
+    while (host, cli, sid) in carried:
+        passed.add((cli, sid))
+        cli, sid = carried[(host, cli, sid)]
+        if (cli, sid) in passed:
+            raise ValueError("%s is damaged: its handoffs on %s lead back to %s session %s" % (SUCCESSIONS, host, cli,
+                                                                                                sid))
+    return cli, sid
 
 
 def handoff_brief(st, handoff_path, src_desc, dst_desc, owner_name, preamble=""):
@@ -426,10 +453,10 @@ def start_codex(st, model, effort, brief, codex):
 def switch(name, cfg, to=None, model=None, effort=None, force=False, dry_run=False, trust=None, preamble=None,
            rehome=None, claude=None, codex=None):
     """Switch one agent. Returns {"ok", "detail", "needs_force", "from", "to", "id"} (id: the agent's session before
-    the switch; a handoff adds "new_id" and "handoff"). Raises SwitchError, before anything
-    is stopped, for a request that cannot be done (unknown agent, not movable, unknown target or model, a handoff
-    with no transcript or rollout to hand over, or a handoff to Codex in a worktree whose hooks Codex would not run,
-    reviewgate.codex_hooks_gap)."""
+    the switch; a handoff adds "new_id" and "handoff", and records the succession: record_succession). Raises
+    SwitchError, before anything is stopped, for a request that cannot be done (unknown agent, not movable, unknown
+    target or model, a handoff with no transcript or rollout to hand over, or a handoff to Codex in a folder whose
+    review gate Codex would not run, reviewgate.codex_hooks_gap)."""
     sess = find(name, cfg)
     st = state(sess)
     s = usage.settings(cfg)
@@ -550,6 +577,7 @@ def switch(name, cfg, to=None, model=None, effort=None, force=False, dry_run=Fal
                                  "%s%s" % (dst, hpath, said))
             return result
         moved = rehome(cur_cli, st["id"], dst_cli, new_id, st["name"], st["cwd"]) if rehome else 0
+        record_succession(cfg, st["name"], (cur_cli, st["id"]), (dst_cli, new_id))
         result.update(ok=not not_briefed, new_id=new_id, handoff=str(hpath),
                       detail="handed over to %s as session %s (handoff record %s; %s%s)%s" % (
                           dst, new_id[:8], hpath, "mail routing moved" if moved else "no mail routing to move", said,
