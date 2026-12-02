@@ -16,8 +16,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import fixtures  # noqa: E402  (first: a scratch config with an example owner, _kitenv)
 import stand_ins  # noqa: E402
-from agentboard import (actions, classify, cli, collect, config, credits, gmailstate, mailbox, relaunch,  # noqa: E402
-                        restart, sent, sources)
+from agentboard import (actions, classify, cli, collect, config, credits, gmailstate, groups, mailbox,  # noqa: E402
+                        relaunch, restart, sent, sources)
 
 _scratch = Path(tempfile.mkdtemp())          # no test writes the owner's real record of what was sent, its marks, or
 sent.PATH, sent.MARKS = _scratch / "sent.jsonl", _scratch / "sent-marks.jsonl"     # the actions log (and its locks)
@@ -367,6 +367,34 @@ class NamesTest(unittest.TestCase):
         rows = [{"display": "admin", "id": "0190bbbb-aaaa"}, {"display": "admin", "id": "0190bbbb-bbbb"}, {"display": "x", "id": "1"}]
         classify.disambiguate(rows)
         self.assertEqual([r["display"] for r in rows], ["admin · aaaa", "admin · bbbb", "x"])
+
+
+class EarlierSessionsTest(unittest.TestCase):
+    A, B, C, D = ("%s-2222-3333-4444-555555555555" % (x * 8) for x in "abcd")
+
+    @staticmethod
+    def handoff(old, new):
+        return {"at": NOW, "host": "desktop", "name": "fab", "from": {"cli": "claude", "id": old},
+                "to": {"cli": "codex", "id": new}}
+
+    def test_a_chain_of_handoffs_gives_each_session_those_before_it_nearest_first(self):
+        got = groups.earlier_sessions([self.handoff(self.A, self.B), self.handoff(self.C, self.D),
+                                       self.handoff(self.B, self.C)])
+        self.assertEqual(got, {self.B: [self.A], self.C: [self.B, self.A], self.D: [self.C, self.B, self.A]})
+        self.assertEqual(groups.earlier_sessions([]), {})
+
+    def test_the_same_handoff_recorded_twice_counts_once(self):
+        self.assertEqual(groups.earlier_sessions([self.handoff(self.A, self.B), self.handoff(self.A, self.B)]),
+                         {self.B: [self.A]})
+
+    def test_records_that_cannot_be_a_handoff_raise(self):
+        for records, why in [([{"from": {"id": self.A}}], "needs from.id and to.id"),
+                             ([self.handoff(self.A, "not-an-id")], "two different session ids"),
+                             ([self.handoff(self.A, self.A)], "two different session ids"),
+                             ([self.handoff(self.A, self.C), self.handoff(self.B, self.C)], "carried on two"),
+                             ([self.handoff(self.A, self.B), self.handoff(self.B, self.A)], "loop")]:
+            with self.subTest(why), self.assertRaisesRegex(ValueError, why):
+                groups.earlier_sessions(records)
 
 
 class GitStageTest(unittest.TestCase):
@@ -1083,6 +1111,31 @@ class CollectorTest(unittest.TestCase):
             self.assertIn("Running on work while default has room", a["login_note"])
             self.assertEqual(list(col.models.memo), [(sid, None)])     # agents no longer there are forgotten
             self.assertEqual(snap["problems"], [])
+
+    def test_each_agent_carries_the_sessions_it_was_handed_over_from(self):
+        """agent-switch's handoffs (Claude Code <-> Codex starts a new session) reach each tile as "previous", the
+        nearest first, for the Mac to put the new tile where the old one was in its group; a damaged record is a
+        problem, and the tiles keep the last good reading."""
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            a, b, c, solo = ("%s-2222-3333-4444-555555555555" % (x * 8) for x in "abcd")
+            handoffs = d / "successions.jsonl"
+            handoffs.write_text("".join(json.dumps({"at": NOW - 100 * i, "host": "desktop", "name": "fab",
+                                                    "from": {"cli": "claude", "id": old},
+                                                    "to": {"cli": "codex", "id": new}}) + "\n"
+                                        for i, (old, new) in enumerate([(a, b), (b, c)])))
+            col = fixtures.collector(d, claude=lambda: [fixtures.session(c, "fab", NOW - 60),
+                                                        fixtures.session(solo, "solo", NOW - 60)])
+            snap = col.snapshot(NOW)
+            by = {x["id"]: x for x in snap["agents"]}
+            self.assertEqual((by[c]["previous"], by[solo]["previous"]), ([b, a], []))
+            self.assertEqual(snap["problems"], [])
+            with open(handoffs, "a") as fh:
+                fh.write(json.dumps({"at": NOW, "from": {"cli": "codex", "id": c}}) + "\n")
+            snap = col.snapshot(NOW + 11)
+            self.assertEqual({x["id"]: x["previous"] for x in snap["agents"]}[c], [b, a])
+            self.assertEqual([p["source"] for p in snap["problems"]], ["handoffs"])
+            self.assertIn("needs from.id and to.id", snap["problems"][0]["error"])
 
     def test_a_stuck_background_wait_reads_idle(self):
         with tempfile.TemporaryDirectory() as d:

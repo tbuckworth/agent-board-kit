@@ -1,10 +1,10 @@
 """agent-mail between machines, over SSH (remote.call): a machine with config mail_proxy (the Mac) runs its mail
 commands on the central mailroom (the desktop) through proxy, and serve answers what one machine asks another: a
 proxied mail or group command, a delivery to a session, the files of a Mail-tab reply for a session to open, a session
-lookup, a transcript search, a group notice flag.
+lookup, native session names in a batch, a transcript search, a group notice flag.
 
 The mail commands a machine proxies are PROXY_ACTIONS, each with the flags it passes on; its group commands go as
-op "group" (groupcmd.proxy). A send or reply also carries the
+op "group" (groupcmd.proxy), an agent's with the session it runs in. A send or reply also carries the
 origin session, resolved where it was typed, and its mail (outbound.Mail.as_json); withdraw carries the origin. The
 result is the text the command prints on the mailroom, which the asking machine prints as its own; the result of a send
 or reply the pre-send review held starts with review.NOT_SENT (exit 3 there). The machines are updated one at a time,
@@ -63,7 +63,8 @@ def serve(ctx, wire):
     answered, and only the configured central mailroom may deliver to a session here or set its group notice flags.
     What a request does: a mail command (mail), a delivery without resume or permission bypass (agent-send, a
     subprocess) to a session by its id or, for a group post, its name, a registry lookup by id or name, a transcript
-    search (recovery.search), the installed Researcher payload for a session (central mailroom only), a group
+    search (recovery.search), native names by exact identity (session-names, including exited sessions), the
+    installed Researcher payload for a session (central mailroom only), a group
     command (groupcmd.serve), raising group notice flags (groups.raise_flags), and
     writing the files of a Mail-tab reply (replyfiles.write, under this machine's replyfiles.FILES_DIR; only from the
     central mailroom), which answers with their paths here."""
@@ -117,6 +118,12 @@ def serve(ctx, wire):
             result = groupcmd.serve(cfg, req)
         elif op == "search":
             result = recovery.search(req["queries"], cfg)
+        elif op == "session-names":
+            identities = {(s["cli"], str(uuid.UUID(s["id"]))) for s in req["sessions"]}
+            if any(cli not in config.CLIS for cli, _sid in identities):
+                raise ValueError("invalid CLI")
+            result = [{"cli": cli, "id": sid, "name": name}
+                      for (cli, sid), name in sorted(registry.session_names(identities).items())]
         elif op == "lookup":
             if "name" in req:   # a group member: a session's exact name
                 sess, code, _ = registry.by_name(registry.all_sessions(), str(req["name"]))
@@ -129,7 +136,7 @@ def serve(ctx, wire):
                 raise ValueError("exact session is not uniquely present in the registry")
             result = {k: sess.get(k) for k in ("cli", "id", "name", "cwd", "live")}
         else:
-            raise ValueError("unsupported RPC operation")
+            raise ValueError(remote.UNSUPPORTED_OPERATION)
         response.update(ok=True, result=result)
     except Exception as e:
         response["error"] = str(e) or type(e).__name__

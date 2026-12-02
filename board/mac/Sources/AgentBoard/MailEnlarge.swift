@@ -91,6 +91,7 @@ enum MailEnlarge {
         config.userContentController.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentEnd,
                                                                 forMainFrameOnly: true, in: MailWidgets.world))
         let web = WKWebView(frame: NSRect(x: 0, y: 0, width: 800, height: 600), configuration: config)
+        MailWeb.enableMagnification(in: web)
         let loader = Loader(plot: shown.plot, problem: problem)
         web.navigationDelegate = loader
         let win = EnlargedWindow(contentRect: web.frame, styleMask: [.titled, .closable, .resizable], backing: .buffered,

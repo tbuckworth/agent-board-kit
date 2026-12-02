@@ -296,9 +296,9 @@ class Ladder(unittest.TestCase):
 
     def test_record_keeps_the_first_login_and_model_and_that_ones_reset(self):
         moves = [{"session": dict(sess(), model=FABLE), "to": "work", "model": None, "from_model": FABLE,
-                  "reason": "limit", "resets_at": NOW + 60},
+                  "reason": "limit", "resets_at": NOW + 60, "left_used_up": True},
                  {"session": dict(sess("work"), model=FABLE), "to": "personal", "model": OPUS, "from_model": FABLE,
-                  "reason": "limit", "resets_at": NOW + 600}]
+                  "reason": "limit", "resets_at": NOW + 600, "left_used_up": False}]
         st = failover.record(failover.record({}, moves[0], NOW), moves[1], NOW + 1)
         e = st["sessions"][SID]
         self.assertEqual((e["home"], e["home_model"], e["current"], e["model"], e["resets_at"]),
@@ -549,7 +549,7 @@ class Decide(unittest.TestCase):
         self.assertEqual(self.decide([sess()], {}, snaps(personal=0), state), ([], []))   # no limit: nothing to say
 
     def test_record_keeps_the_first_login(self):
-        m1 = {"session": sess(), "to": "work", "reason": "limit", "resets_at": NOW + 60}
+        m1 = {"session": sess(), "to": "work", "reason": "limit", "resets_at": NOW + 60, "left_used_up": False}
         st = failover.record({}, m1, NOW)
         self.assertEqual(st["sessions"][SID]["home"], "personal")
         self.assertEqual(st["sessions"][SID]["resets_at"], NOW + 60)
@@ -668,12 +668,44 @@ class IdleOnUsedUpLogin(unittest.TestCase):
         state = failover.record({}, moves[0], NOW)
         there = sess("work", "idle", 600)
         self.assertEqual(self.decide([there], state=state, now=NOW + 1200), ([], []))   # personal still used up
-        # personal reads as having headroom again before the recorded reset: still no move back
-        self.assertEqual(self.decide([there], snaps(), state=state, now=NOW + 1200), ([], []))
         back, _ = self.decide([there], snaps(), state=state, now=WEEK_RESET + 60)
         self.assertEqual([(m["to"], m["reason"], m["prompt"]) for m in back],
                          [("personal", "switch back: personal has reset", None)])
-        self.assertNotIn("resets_at", failover.record(state, back[0], WEEK_RESET + 60)["sessions"][SID])
+        e = failover.record(state, back[0], WEEK_RESET + 60)["sessions"][SID]
+        self.assertNotIn("resets_at", e)
+        self.assertNotIn("left_used_up", e)
+
+    def test_it_comes_back_early_when_the_login_it_left_used_up_has_room_again(self):
+        """The owner reset personal mid-week: its usage fell to zero but its weekly window kept the reset recorded
+        when agents left it. Usage falls only when a window resets, so a login that read used up when the agent left
+        and reads ok now has reset, whatever the recorded time says."""
+        moves, _ = self.decide([sess("personal", "idle", 600)])
+        state = failover.record({}, moves[0], NOW)
+        self.assertTrue(state["sessions"][SID]["left_used_up"])
+        there = sess("work", "idle", 600)
+        early = used_up()
+        early["claude:personal"]["windows"][1] = win("weekly", 100, WEEK_RESET)   # zeroed, same window
+        back, _ = self.decide([there], early, state=state, now=NOW + 1200)
+        self.assertEqual([(m["to"], m["reason"]) for m in back], [("personal", "switch back: personal has reset")])
+        early["claude:personal"].update(stale=True, error="timed out")           # an old reading proves nothing
+        self.assertEqual(self.decide([there], early, state=state, now=NOW + 1200), ([], []))
+        low = used_up()
+        low["claude:personal"]["windows"][1] = win("weekly", 3, WEEK_RESET)       # still short: it waits
+        self.assertEqual(self.decide([there], low, state=state, now=NOW + 1200), ([], []))
+
+    def test_a_limit_that_the_reading_did_not_show_waits_for_the_recorded_reset(self):
+        """The agent hit its limit while personal's reading was not used up (a cached reading, or a limit the windows
+        do not show), with room or with a low 5-hour window: a reading with room later says nothing about the limit's
+        reset, so it waits for the recorded time, which is what stops it bouncing back onto the limit."""
+        limited = {SID: {"window": "seven_day", "resets_at": WEEK_RESET, "text": ""}}
+        there = sess("work", "idle", 600)
+        for at_move in (snaps(), snaps(personal=3)):          # room; the 5-hour window low (3% left, under 10%)
+            moves, _ = self.decide([sess("personal", "busy")], at_move, limits=limited)
+            state = failover.record({}, moves[0], NOW)
+            self.assertFalse(state["sessions"][SID]["left_used_up"])
+            self.assertEqual(self.decide([there], snaps(), state=state, now=NOW + 1200), ([], []))
+            back, _ = self.decide([there], snaps(), state=state, now=WEEK_RESET + 60)
+            self.assertEqual([m["to"] for m in back], ["personal"])
 
     def test_an_agent_started_lower_down_never_bounces_up_onto_the_used_up_login(self):
         moves, _ = self.decide([sess("work", "idle", 600)])   # no record: the move up looks at once

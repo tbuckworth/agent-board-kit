@@ -281,6 +281,7 @@ async function signOut() {
 
 // Everything read from the desktop, gone from memory (signing out, or a session that has ended).
 function forget() {
+  clearPlan();
   forgotAt = asked;                                  // what is still on its way is dropped when it comes (keep, refreshList)
   for (const d of drafts.values()) clearTimeout(d.timer);
   drafts.clear();
@@ -462,9 +463,12 @@ function search(words) {
 
 // ---------------------------------------------------------------- reading threads, and reading ahead
 
-// Whether the list's row for a thread is newer than an answer about it, or a reply in it is still on its way.
+// Whether the list's row for a thread is newer than an answer about it, or a reply in it is still on its way. A rename
+// can change a message header without changing the thread's date, count or distinct display names.
 // The Mac has the same rules (MailRules.behind and .stale in mac/Sources/AgentBoard/Mail.swift): change both together.
-const behind = (show, row) => !!row && (row.last !== show.thread.last || row.count !== show.thread.count);
+const senderNames = (t) => t.sender_names ?? t.agents;
+const behind = (show, row) => !!row && (row.last !== show.thread.last || row.count !== show.thread.count ||
+  JSON.stringify(senderNames(row)) !== JSON.stringify(senderNames(show.thread)));
 const pending = (show) => show.messages.some((m) => m.mine && (m.status === "sending" || m.status === "queued"));
 const stale = (show, row) => behind(show, row) || pending(show);
 
@@ -559,6 +563,7 @@ function openThread(id) {
 function showThread(id) {
   const row = rowOf(id);
   state.openId = state.lastId = id;
+  $("planview").open = matchMedia("(min-width: 900px)").matches;
   shown($("threaderror"), "");
   const v = $("threadview");
   v.hidden = false;
@@ -581,6 +586,7 @@ function showThread(id) {
 // While a thread is on its way: its subject, from the list, over a skeleton, and the bar running. The reply names the
 // thread's own agents from the list, and stays shut until its mail is on screen (replyReady).
 function loading(row) {
+  clearPlan();
   $("docsubject").textContent = row ? row.subject || "(no subject)" : "";
   $("docload").hidden = false;
   $("extrasbutton").hidden = true;
@@ -606,7 +612,7 @@ async function load(id, fresh) {
   }
 }
 
-// The open thread read again when the list shows it changed, or while a reply in it is on its way.
+// Recheck the open thread against its list row. Outside the list, ask the desktop directly.
 function recheckOpen() {
   if (!state.openId || !state.shown || state.shown.thread.id !== state.openId) return;
   const row = rowOf(state.openId);
@@ -614,9 +620,10 @@ function recheckOpen() {
     state.shown.thread.box = row.box;
     state.shown.thread.researcher = row.researcher;
   }
-  if (stale(state.shown, row) ||
-      (!row && !fetching.has(state.openId) &&
-       (state.shown.thread.researcher || researcherUnconfirmed.has(state.openId)))) load(state.openId, true);
+  const thread = state.shown.thread;
+  const checkUnlisted = thread.sender_names?.length || thread.researcher || researcherUnconfirmed.has(state.openId);
+  if (stale(state.shown, row) || (!row && !fetching.has(state.openId) && checkUnlisted)) load(state.openId, true);
+  refreshPlan();
 }
 
 // Room under the document for the floating buttons, so they never cover its last lines (a style of the page's own,
@@ -663,12 +670,100 @@ function display(s) {
   showAttachments(s.messages);
   showExtrasButton();
   showModes();
+  showPlanMessages(s);
   const mail = s.messages.filter((m) => !m.mine);
   $("replyto").textContent = mail.length ? "Reply to " + mail[mail.length - 1].from : "Reply";
   showDraft();
   if (t.unread) markRead(s);
   readAhead();                                       // the two below it, now that it is in
 }
+
+// Plans have their own read: an agent can update its checklist without sending another mail. A response belongs
+// only to the selected message in the open thread; changing either clears the old plan before asking again.
+let planRequest = 0, planThread = null, planKey = null, planBusy = false;
+
+function clearPlan() {
+  planRequest += 1;
+  planThread = planKey = null;
+  planBusy = false;
+  $("planmessage").replaceChildren();
+  $("plansteps").replaceChildren();
+  $("planmeta").textContent = "";
+  $("plannote").textContent = "";
+  $("planlabel").textContent = "Checking…";
+}
+
+function showPlanMessages(s) {
+  const previous = planThread === s.thread.id ? planKey : null;
+  if (planThread !== s.thread.id) {
+    clearPlan();
+    $("planview").open = matchMedia("(min-width: 900px)").matches;
+  }
+  const messages = s.messages.filter((m) => !m.mine);
+  $("planmessage").replaceChildren(...messages.map((m) => {
+    const option = document.createElement("option");
+    option.value = m.key;
+    option.textContent = m.from + " · " + fullTime(m.ts);
+    return option;
+  }));
+  $("planmessage").value = messages.some((m) => m.key === previous) ? previous : messages.at(-1)?.key || "";
+  refreshPlan();
+}
+
+async function refreshPlan() {
+  const thread = state.openId, key = $("planmessage").value;
+  if (!thread || !state.shown || state.shown.thread.id !== thread) return;
+  if (planThread !== thread || planKey !== key) {
+    planRequest += 1;
+    planBusy = false;
+    planThread = thread;
+    planKey = key;
+    $("plansteps").replaceChildren();
+    $("planmeta").textContent = "";
+    $("plannote").textContent = "";
+    $("planlabel").textContent = key ? "Checking…" : "No agent message";
+  }
+  if (!key || planBusy) return;
+  planBusy = true;
+  const n = ++planRequest;
+  try {
+    const got = await api("mail_plan", { thread, key });
+    if (n !== planRequest || state.openId !== thread || got.thread !== thread || got.key !== key) return;
+    const p = got.plan;
+    const current = p.steps.find((s) => s.status === "in_progress");
+    $("planlabel").textContent = p.stale ? "Older record" : p.availability === "available" ?
+      (current ? current.text : "Recorded checklist") : p.availability === "absent" ? "No recorded plan" : "Unavailable";
+    $("planmeta").textContent = [p.agent, p.source, p.updated_at ? "Updated " + fullTime(p.updated_at) :
+      "Update time unknown", p.stale ? "May be out of date" : null].filter(Boolean).join(" · ");
+    $("plannote").textContent = p.note;
+    $("plansteps").replaceChildren(...p.steps.map((s, i) => {
+      const li = document.createElement("li"), mark = document.createElement("span"), text = document.createElement("span");
+      li.className = ["completed", "in_progress", "pending", "not_run"].includes(s.status) ? s.status : "unknown";
+      mark.className = "stepmark";
+      mark.textContent = s.status === "completed" ? "✓" : s.status === "in_progress" ? "●" :
+        s.status === "pending" ? String(i + 1) : s.status === "not_run" ? "–" : "?";
+      mark.setAttribute("aria-hidden", "true");
+      text.className = "steptext";
+      text.textContent = s.text;
+      const status = document.createElement("small");
+      status.textContent = { completed: "Completed", in_progress: "Current", pending: "Upcoming", not_run: "Not run" }[s.status] ||
+        "Completion unknown";
+      text.append(status);
+      li.append(mark, text);
+      return li;
+    }));
+  } catch (e) {
+    if (n !== planRequest || state.openId !== thread) return;
+    if (e instanceof NotSignedIn) return restart();
+    $("planlabel").textContent = "Refresh failed";
+    $("plannote").textContent = "Plan could not be refreshed. " + (e.message || String(e));
+  } finally {
+    if (n === planRequest) planBusy = false;
+  }
+}
+
+$("planmessage").addEventListener("change", refreshPlan);
+matchMedia("(min-width: 900px)").addEventListener("change", (e) => { $("planview").open = e.matches; });
 
 // What the frame (whose sandbox runs no script) cannot do, in the sheet over the thread, in message order, each
 // message's under a heading with its sender and time: its options and plots, drawn by the Mac tab's renderer, and its
@@ -1612,9 +1707,6 @@ function showDraft() {
 }
 
 let answersShown = "";           // what the reply's answers on screen show, the thread's and the comments' fields too
-let answersWords = "";           // the agent's words in them
-let answersSeen = false;         // they have been seen to their end since those words last changed
-let answersFromTop = false;      // those words changed out of sight: the answers show from their start when next seen
 
 // The draft's answers above the reply's text, each whole as it is sent (ReplyText): the question and the options
 // picked, the agent's words, quoted and laid out left to right whatever letters they hold, then the owner's answer,
@@ -1628,12 +1720,6 @@ function showAnswers(d) {
                                 d.comments.map((c) => [c.id, c.quote])]);
   if (shown === answersShown) return;
   answersShown = shown;
-  const words = JSON.stringify([d.picks.map(ReplyText.asked), d.comments.map((c) => c.quote)]);
-  if (words !== answersWords) {
-    answersWords = words;
-    answersSeen = false;
-    answersFromTop = sheet !== $("reply");
-  }
   $("answers").replaceChildren(...d.picks.map(answerEntry), ...d.comments.map(commentEntry));
   $("answers").hidden = !d.picks.length && !d.comments.length;
 }
@@ -1705,27 +1791,9 @@ function commentEntry(c) {
 
 // No answers on screen (a thread left, everything forgotten): the next thread's are drawn when it is in.
 function clearAnswers() {
-  answersShown = answersWords = "";
-  answersSeen = answersFromTop = false;
+  answersShown = "";
   $("answers").replaceChildren();
   $("answers").hidden = true;
-}
-
-// Whether the answers are taller than their room and have not been scrolled to their end since the agent's words in
-// them last changed, as on the Mac (ComposeBox.unseen): Send waits, so nothing in them is sent unread. They count as
-// seen once their end is on screen, in a reply sheet that is up. Changed while the sheet was down, they show from
-// their start: Chrome keeps a hidden list's offset, which could be its end.
-function answersUnseen() {
-  const a = $("answers");
-  if (a.hidden) return false;
-  if (sheet === $("reply")) {
-    if (answersFromTop) {
-      answersFromTop = false;
-      a.scrollTop = 0;
-    }
-    if (a.scrollTop + a.clientHeight >= a.scrollHeight - 1) answersSeen = true;
-  }
-  return !answersSeen;
 }
 
 // The open thread's draft held still while its reply may have reached the desktop (send), as the Mac's frozen draft
@@ -1743,12 +1811,10 @@ function showHeld() {
 
 function updateFab() {
   const ready = replyReady();
-  const unseen = answersUnseen();
   $("replylabel").textContent = state.openId && hasDraft(state.openId) ? "Draft" : "Reply";
   $("replybutton").hidden = sheet === $("reply") || !ready;
-  $("send").disabled = sending || !ready || unseen;
+  $("send").disabled = sending || !ready;
   $("discard").disabled = sending;
-  $("answersmore").hidden = !unseen;
   showHeld();
   $("orchbutton").hidden = sheet === $("orchsheet");
   $("orchsend").disabled = sending || !$("orchtext").value.trim();
@@ -1860,21 +1926,16 @@ async function approved(action, request, say, more) {
 // Send the open thread's draft: its answers, the Mac's comments and the owner's words, put together as the Mac puts
 // them
 // (ReplyText.reply), and its files, named from the desktop's drafts by their SHA-256; the passkey approves exactly
-// this reply (approved), then the desktop sends it. Only once the thread's own mail is on screen (replyReady), and its
-// answers have been seen to their end (answersUnseen). The draft holds the request, its key made at the first try,
-// until the desktop has it, as the Mac's draft does (Draft.begin and finish), and is saved with that key first, so the
-// desktop empties the draft holding it once the mailroom has the reply, on the Mac too; a draft that could not be
-// saved, or changed on the Mac meanwhile (the note says so), is not sent. A refusal (the desktop kept nothing) lets
-// the key go, and so does an approval that failed on a first try (nothing left the phone); any other failure, one with
-// no answer too, may have reached the desktop, which keeps a key's first reply only, so the draft holds still
-// (showHeld) and Send sends that same request again.
+// this reply (approved), then the desktop sends it. Only once the thread's own mail is on screen (replyReady). The
+// draft holds the request, its key made at the first try, until the desktop has it, as the Mac's draft does
+// (Draft.begin and finish), and is saved with that key first, so the desktop empties the draft holding it once the
+// mailroom has the reply, on the Mac too; a draft that could not be saved, or changed on the Mac meanwhile (the note
+// says so), is not sent. A refusal (the desktop kept nothing) lets the key go, and so does an approval that failed
+// on a first try (nothing left the phone); any other failure, one with no answer too, may have reached the desktop,
+// which keeps a key's first reply only, so the draft holds still (showHeld) and Send sends that same request again.
 async function send() {
   if (!replyReady()) {
     $("sendstatus").textContent = "Not sent: this thread's mail is not on screen yet.";
-    return;
-  }
-  if (answersUnseen()) {
-    $("sendstatus").textContent = "Not sent: scroll the answers to their end first.";
     return;
   }
   keepDraft();
@@ -2332,8 +2393,6 @@ $("scrim").addEventListener("click", closeSheet);
 document.querySelectorAll(".sheetclose").forEach((b) => b.addEventListener("click", closeSheet));
 $("doc").addEventListener("load", frameLoaded);
 $("text").addEventListener("input", () => { keepDraft(); updateFab(); saveSoon(state.openId); });
-$("answers").addEventListener("scroll", updateFab, { passive: true });
-window.addEventListener("resize", updateFab);       // the keyboard, shown or hidden, changes the answers' room
 $("attach").addEventListener("change", () => { const l = $("attach").files; attach(l).finally(() => { $("attach").value = ""; }); });
 $("discard").addEventListener("click", discardDraft);
 $("versionsbutton").addEventListener("click", () => { $("versions").hidden = !$("versions").hidden; });

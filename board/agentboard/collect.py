@@ -4,7 +4,7 @@ import re
 import time
 from pathlib import Path
 
-from . import classify, config, sources
+from . import classify, config, groups, sources
 
 EVENTS_PER_AGENT = 25
 NOTES_PER_AGENT = 8
@@ -176,7 +176,8 @@ class Collector:
     reads the mailroom's recent security alerts (sources.security_alerts) with each snapshot, for the Mac's
     notifications; prs (PullRequests) feeds the agents' git chips and the worktree rows; sent and restart are the
     agentboard modules whose counts and status it carries; logins gives the logins a new agent can be started on by
-    name (sources.manual_logins), read with each snapshot.
+    name (sources.manual_logins), read with each snapshot; handoffs is the file of agent-switch's handoffs
+    (sources.HANDOFFS when None), which gives each agent the sessions it carried on ("previous").
     Whether the owner has read an agent's mail (is_read) comes from gmail and mailbox together.
     None leaves a section out. The other arguments replace the readers their defaults name."""
 
@@ -185,7 +186,7 @@ class Collector:
                  worktrees=None, desktop=None, restored=None, waits=sources.stuck_waits, routing=sources.claude_routing,
                  stops=sources.last_turn_failed, stuck_mail=sources.stuck_mail, sent=None, restart=None,
                  chats=None, meetings=None, mailbox=None, security_alerts=sources.security_alerts, keyring=None,
-                 logins=None):
+                 logins=None, handoffs=None):
         self.events = events or sources.EventLog()
         self.codex = codex or sources.CodexReader()
         self.mail = mail or sources.MailStore()
@@ -212,6 +213,9 @@ class Collector:
         self.waits = sources.Periodic(self._read_waits, 30, {}, sync=True)
         self.mail_fn = stuck_mail
         self.stuck = sources.Periodic(self._read_stuck_mail, 30, {}, sync=True)
+        # {session id: the sessions it carried on} from agent-switch's handoffs, for the Mac to keep tiles in their groups
+        handoffs = handoffs or sources.HANDOFFS
+        self.handoffs = sources.Periodic(lambda: groups.earlier_sessions(sources.read_jsonl(handoffs)), 10, {}, sync=True)
         self.routing_fn = routing
         self.models = RetryMemo(300)           # (session id, pid) -> model, for agents on a later login
         self.stops_fn = stops
@@ -221,7 +225,7 @@ class Collector:
             ("usage", usage), ("Gmail", gmail), ("worktrees", worktrees), ("Desktop", desktop), ("keyring", keyring),
             ("pull requests", prs), ("meetings", meetings), ("mailbox", mailbox), ("tmux", self.tmux),
             ("background waits", self.waits),
-            ("stuck mail", self.stuck)) if c is not None}
+            ("stuck mail", self.stuck), ("handoffs", self.handoffs)) if c is not None}
         self.problems = []                     # {source, error}: what failed in the last agents() and snapshot()
         self.last_mail = {"by_session": {}}    # the mail the last agents() read, for tick_seen()
         self.subagent_ids = set()
@@ -340,6 +344,7 @@ class Collector:
             self.problems.append({"source": "restored agents", "error": sources.error_text(e)})
             restored = {}
         rows, orch = [], orchestrator_dir()
+        earlier = self.handoffs.maybe_refresh(now)
         for sid, s in reg.items():
             ev = evs.get(sid, {})
             if is_orchestrator(sid, s.get("name") or ev.get("name"), s.get("cwd") or ev.get("cwd"), orch):
@@ -383,6 +388,7 @@ class Collector:
                 "account_default": s.get("account_default", True), "account_label": s.get("account_label"),
                 "config_dir": s.get("config_dir") or "",
                 "subagents": sorted(subagents.get(sid, []), key=lambda x: x["nickname"]),
+                "previous": earlier.get(sid, []),
             }
             if not a["live"]:
                 a["events"] = a["events"][-10:]

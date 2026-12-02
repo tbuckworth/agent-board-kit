@@ -2,6 +2,7 @@
 points every config and state path at a scratch folder with an example owner (_kitenv)."""
 import datetime
 import json
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -58,6 +59,52 @@ def write_jsonl(path, rows):
     return str(path)
 
 
+def claude_todos(sid, items, at, call_id):
+    """A successful native TodoWrite call/result pair for sid, with the recorded items and epoch time at."""
+    return [{"sessionId": sid, "timestamp": iso(at), "type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": call_id, "name": "TodoWrite", "input": {"todos": items}}]}},
+        {"sessionId": sid, "timestamp": iso(at), "type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": call_id, "content": "saved"}]}}]
+
+
+def codex_plan(sid, items, at, call_id, name):
+    """Return a native rollout header for sid and a successful name/call_id plan update of items at epoch at.
+    Builds new records without I/O or input mutation. Invalid JSON values or timestamps raise TypeError/ValueError.
+    """
+    return [{"type": "session_meta", "payload": {"id": sid}},
+            {"timestamp": iso(at), "type": "response_item", "payload": {
+                "type": "function_call", "name": name, "call_id": call_id,
+                "arguments": json.dumps({"plan": items})}},
+            {"timestamp": iso(at), "type": "response_item", "payload": {
+                "type": "function_call_output", "call_id": call_id, "output": "Plan updated"}}]
+
+
+def researcher_run(root, name, state_text, titles):
+    """Build a synthetic run under root with name, literal state_text and ordered workflow titles. Returns
+    (run path, plugin path, config path, handoff text). Creates directories and writes/overwrites state.md,
+    WORKFLOW.md and plans.json in this fixture root; performs no network calls. I/O failures raise OSError.
+    """
+    run, plugin = root / "runs" / name, root / "plugin"
+    run.mkdir(parents=True, exist_ok=True)
+    (plugin / "docs").mkdir(parents=True, exist_ok=True)
+    (run / "state.md").write_text(state_text)
+    (plugin / "docs/WORKFLOW.md").write_text("".join(
+        "## Step %d: %s\n" % (n, title) for n, title in enumerate(titles, 1)))
+    config = root / "plans.json"
+    config.write_text(json.dumps({"run_roots": [str(root / "runs")], "plugin_roots": [str(plugin)], "runner_logs": {}}))
+    handoff = ("# Autonomous Email Handoff\n- Run host SSH alias: desktop\n- Run directory on the run host: %s\n"
+               "- Plugin directory on the run host: %s\n" % (run, plugin))
+    return run, plugin, config, handoff
+
+
+def researcher_experiments(run):
+    """Copy a public synthetic version of the recorded methods-order/experiment schema into a fixture run.
+    Writes plan/result/started files only under run; returns the run path. I/O errors propagate.
+    """
+    shutil.copytree(Path(__file__).parent / "data/researcher-experiments", run, dirs_exist_ok=True)
+    return run
+
+
 def parse_file(parse, path):
     """A whole transcript through one of the parsers sources.read_appended runs."""
     with open(path, "rb") as fh:
@@ -91,8 +138,10 @@ def collector(d, claude=lambda: [], panes=lambda: [], **kw):
     home codex/ and the mailroom database mailroom.sqlite, with git read for real. Two readers of live state stand in:
     `claude` for the ~/.claude session registry (rows as session() builds them) and `panes` for tmux_list_panes, since
     the real ones hold the machine's running agents; and the agents' stuck waits and mail are looked for in an empty process
-    table, not the live /proc. kw: the Collector's other arguments, waits and stuck_mail included."""
+    table, not the live /proc. agent-switch's handoffs are read from successions.jsonl in `d`. kw: the Collector's other
+    arguments, waits and stuck_mail included."""
     d = Path(d)
+    kw.setdefault("handoffs", d / "successions.jsonl")
     kw.setdefault("waits", lambda pids: sources.stuck_waits(pids, {}))
     kw.setdefault("stuck_mail", lambda pids, now=None: sources.stuck_mail(pids, {}, now))
     return collect.Collector(events=sources.EventLog(d / "events.jsonl"), codex=sources.CodexReader(d / "codex"),
@@ -271,3 +320,10 @@ class Voice:
     def close(self):
         self.server.shutdown()
         self.server.server_close()
+
+
+def enter(test, cm):
+    """TestCase.enterContext for Python 3.9 and 3.10: enter cm now, exit it at the test's cleanup."""
+    value = cm.__enter__()
+    test.addCleanup(cm.__exit__, None, None, None)
+    return value

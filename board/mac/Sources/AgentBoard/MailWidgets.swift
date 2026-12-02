@@ -142,6 +142,17 @@ enum WidgetTest {
     static func run() -> Int32 {
         var fails: [String] = []
         func check(_ ok: Bool, _ what: String) { if !ok { fails.append(what) } }
+        /// Exercise WebKit's native content scaling on a loaded offscreen view, then restore its scale.
+        func magnification(_ view: WKWebView, _ name: String) {
+            check(view.allowsMagnification, "\(name) accepts trackpad magnification")
+            let original = view.magnification, pageZoom = view.pageZoom
+            let center = NSPoint(x: view.bounds.midX, y: view.bounds.midY)
+            view.setMagnification(original * 1.5, centeredAt: center)
+            check(Renderer.wait(3, step: 0.01) { abs(view.magnification - original * 1.5) < 0.01 },
+                  "\(name) magnifies its loaded content")
+            check(view.pageZoom == pageZoom, "\(name) magnification preserves the board's page zoom")
+            view.setMagnification(original, centeredAt: center)
+        }
         guard case .success = MailWidgets.script else {
             if case .failure(let e) = MailWidgets.script { print("FAIL: widgets.js not loaded: \(e.localizedDescription)") }
             return 1
@@ -177,6 +188,7 @@ enum WidgetTest {
                 print("FAIL: the widgets were not drawn in 15 s; problems: \(problems)")
                 return 1
             }
+            magnification(web, "Mail document")
             check(js("document.querySelectorAll('[data-widget=\"s5-0\"] .abw-opt').length") as? Int == 3, "three option cards")
             check(js("document.querySelector('[data-widget=\"s5-0\"] .abw-badge').parentNode.textContent") as? String
                   == "2. Ship it nowRecommended", "the recommended badge on option 2")
@@ -376,6 +388,7 @@ enum WidgetTest {
             let card = js("document.querySelector('[data-widget=\"s5-1\"] svg.abw-chart').getBoundingClientRect().width") as? Double ?? 0
             check(opened("svg.abw-chart") && MailEnlarge.window?.title == js("document.querySelector('[data-widget=\"s5-1\"] .abw-title').textContent") as? String,
                   "a click opens the plot in a window titled with it")
+            if let enlarged = MailEnlarge.web { magnification(enlarged, "Enlarged plot") }
             let wide = big("document.querySelector('svg.abw-chart').getBoundingClientRect().width") as? Double ?? 0
             check(wide > card * 1.4, "the window's plot is larger than the mail's: \(wide) against \(card)")
             let before = big("document.querySelector('svg.abw-chart g').textContent") as? String

@@ -118,9 +118,12 @@ CONVERSATION = write_jsonl([{"type": "user", "message": {"content": "Do the thin
 
 
 class Switching(unittest.TestCase):
+    def setUp(self):
+        self.successions = homes.temp_dir(self) / "successions.jsonl"   # switch.SUCCESSIONS in every run_switch
+
     def run_switch(self, st, calls=None, transcript=CONVERSATION, rollout=CONVERSATION, **kw):
         """transcript, rollout: what the Claude transcript and the Codex rollout lookups give (a path, None, or an
-        exception to raise)."""
+        exception to raise). Successions go to self.successions."""
         calls = {} if calls is None else calls
         sess = kw.pop("sess", None) or {"id": st["id"], "name": st["name"], "cli": st["cli"], "account": st["account"],
                                         "live": True}
@@ -137,7 +140,8 @@ class Switching(unittest.TestCase):
         # switch() is the decision under test: each step that would reach the agent or a CLI is a stand-in (its
         # lookup, the CLIs' model catalogs, stopping it, the move and relaunches in its pane, its files), each
         # driven for real elsewhere (test_resolve, ClaudeModels, StartCodex, test_failover's Move)
-        patches = [mock.patch.object(switch, "find", return_value=sess),
+        patches = [mock.patch.object(switch, "SUCCESSIONS", self.successions),
+                   mock.patch.object(switch, "find", return_value=sess),
                    mock.patch.object(switch, "state", return_value=st),
                    mock.patch.object(switch, "claude_models", side_effect=claude_models),
                    mock.patch.object(switch, "codex_models", return_value=CODEX_MODELS),
@@ -369,6 +373,46 @@ class Switching(unittest.TestCase):
             self.assertTrue(res["detail"].startswith("would"), res["detail"])
             self.assertEqual(calls, {})
 
+    def test_a_handoff_records_which_session_carried_on_which(self):
+        """Each handoff whose new session appeared adds one line, owner-only, briefed or not; nothing else is
+        rewritten."""
+        before = time.time()
+        res, _, _ = self.run_switch(agent(), to="codex")
+        self.assertTrue(res["ok"], res)
+        res, _, _ = self.run_switch(agent("codex", None, "gpt-6.1-sol", "xhigh"), to="claude:work", new_id="sess-3")
+        self.assertTrue(res["ok"], res)
+        res, _, _ = self.run_switch(agent(), to="codex", new_id="thread-4", queue_error="codex queue failed")
+        self.assertFalse(res["ok"])   # not briefed: still the agent's session now
+        rows = [json.loads(line) for line in self.successions.read_text().splitlines()]
+        old = agent()["id"]
+        self.assertEqual([{k: v for k, v in r.items() if k != "at"} for r in rows],
+                         [{"host": HOST, "name": "agent-x", "from": {"cli": "claude", "id": old},
+                           "to": {"cli": "codex", "id": "thread-2"}},
+                          {"host": HOST, "name": "agent-x", "from": {"cli": "codex", "id": old},
+                           "to": {"cli": "claude", "id": "sess-3"}},
+                          {"host": HOST, "name": "agent-x", "from": {"cli": "claude", "id": old},
+                           "to": {"cli": "codex", "id": "thread-4"}}])
+        self.assertTrue(all(isinstance(r["at"], float) and before <= r["at"] <= time.time() for r in rows))
+        self.assertEqual(self.successions.stat().st_mode & 0o777, 0o600)
+
+    def test_no_succession_without_a_new_session(self):
+        """A dry run, a refusal, a busy agent without --force, nothing to do, a same-CLI switch (the session id is
+        kept) and a handoff whose new session never appeared record nothing."""
+        with self.assertRaisesRegex(switch.SwitchError, "no transcript"):
+            self.run_switch(agent(), to="codex", transcript=None)
+        self.assertFalse(self.successions.exists())
+        for st, kw in ((agent(), {"to": "codex", "dry_run": True}),
+                       (agent(busy=True), {"to": "codex"}),
+                       (agent(), {"to": "claude:personal"}),
+                       (agent(), {"to": "claude:work"}),
+                       (agent("codex", None, "gpt-6.1-sol", "xhigh"), {"effort": "ultra"}),
+                       (agent(), {"to": "codex", "new_id": None}),
+                       (agent(), {"to": "codex", "stopped": False})):
+            with self.subTest(kw=kw):
+                res, _, _ = self.run_switch(st, **kw)
+                self.assertNotIn("new_id", res)
+                self.assertFalse(self.successions.exists())
+
 
 class StartCodex(unittest.TestCase):
     def start(self, live_ids, **env):
@@ -395,6 +439,27 @@ class StartCodex(unittest.TestCase):
         self.assertEqual([c for c in bins.calls("codex") if c[:1] == ["queue"]], [])
 
 
+class Successor(unittest.TestCase):
+    def setUp(self):
+        homes.patch(self, switch, "SUCCESSIONS", homes.temp_dir(self) / "successions.jsonl")
+
+    def test_handoffs_are_followed_one_after_another_on_their_own_host(self):
+        switch.record_succession(CFG, "agent-x", ("claude", "c1"), ("codex", "x1"))
+        switch.record_succession(dict(CFG, host_id="mac"), "agent-x", ("codex", "x1"), ("claude", "m1"))
+        switch.record_succession(CFG, "agent-x", ("codex", "x1"), ("claude", "c2"))   # Claude Code, Codex, Claude Code
+        self.assertEqual(switch.successor(HOST, "claude", "c1"), ("claude", "c2"))
+        self.assertEqual(switch.successor(HOST, "codex", "x1"), ("claude", "c2"))
+        self.assertEqual(switch.successor(HOST, "claude", "c2"), ("claude", "c2"))   # carried on by none
+        self.assertEqual(switch.successor("mac", "codex", "x1"), ("claude", "m1"))
+
+    def test_a_damaged_file_that_leads_back_to_a_session_is_an_error(self):
+        switch.record_succession(CFG, "agent-x", ("claude", "c1"), ("codex", "x1"))
+        switch.record_succession(CFG, "agent-x", ("codex", "x1"), ("claude", "c1"))
+        with self.assertRaisesRegex(ValueError, "successions.jsonl is damaged: its handoffs on %s lead back to claude "
+                                                "session c1" % HOST):
+            switch.successor(HOST, "claude", "c1")
+
+
 class Chained(unittest.TestCase):
     def test_history_survives_a_second_switch(self):
         with mock.patch.object(switch, "HANDOFF_DIR", Path(tempfile.mkdtemp()) / "agent-switch"):
@@ -417,6 +482,7 @@ class PerTokenLogin(unittest.TestCase):
     run_switch = Switching.run_switch   # switch() with the agent and the CLIs stood in for
 
     def setUp(self):
+        Switching.setUp(self)
         self.cfg = json.loads(json.dumps(CFG))
         self.cfg["usage"]["claude_accounts"]["gemini"] = homes.per_token_login(self)
         self.gem = dict(agent(account="gemini", model=homes.NEON, effort="high"))

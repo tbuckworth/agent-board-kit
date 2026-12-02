@@ -5,6 +5,7 @@ own logs and state files, mailing the owner). Nothing here writes to another too
   Codex sessions   ~/.codex/state_5.sqlite (threads)     live = its writer lock is actually HELD (/proc/locks);
                    ~/.codex/thread-writer-locks/*.lock    a lock file alone outlives its process
   Status log       ~/.local/state/agent-status/events.jsonl, tailed incrementally
+  Handoffs         ~/.local/state/agent-switch/successions.jsonl (agent-switch), read whole every 10 s
   Mailroom store   ~/.local/state/agent-mail/mailroom.sqlite, opened read-only
   Metrics          /proc/meminfo, /proc/stat, statvfs, one long-lived `nvidia-smi -l`
   Usage            `agent-usage --json`, or its cache file (read only) when agent-usage is missing or fails
@@ -38,6 +39,8 @@ SESSION_ID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0
 CLAUDE_HOME = Path(os.environ.get("CLAUDE_CONFIG_DIR", HOME / ".claude"))
 CODEX_HOME = Path(os.environ.get("CODEX_HOME", HOME / ".codex"))
 STATUS_LOG = Path(os.environ.get("AGENT_STATUS_DIR", HOME / ".local/state/agent-status")) / "events.jsonl"
+# agent-switch's record of its handoffs between Claude Code and Codex: which new session carried on which
+HANDOFFS = HOME / ".local/state/agent-switch/successions.jsonl"
 MAIL_STATE = config.MAIL_STATE
 MAIL_DB = MAIL_STATE / "mailroom.sqlite"
 MAIL_MESSAGES = MAIL_STATE / "messages"    # the mailroom's message store: each agent mail as it was sent
@@ -807,6 +810,65 @@ def read_cache(path, default, log):
         return default
 
 
+def markdown_lines(text):
+    """Yield (zero-based line number, text) from a Markdown string outside fenced examples. An unclosed fence
+    excludes the rest of the string. Performs no I/O and does not mutate its input.
+    """
+    fence = None
+    for n, line in enumerate(text.splitlines()):
+        mark = re.match(r"^\s*(`{3,}|~{3,})", line)
+        if mark:
+            token = mark.group(1)
+            if fence is None:
+                fence = token
+            elif token[0] == fence[0] and len(token) >= len(fence):
+                fence = None
+        elif fence is None:
+            yield n, line
+
+
+def mapping_blocks(lines, indent):
+    """Raw value blocks for keys at exactly indent spaces. Does not evaluate YAML, mutate input or perform I/O.
+    Duplicate keys raise ValueError; deeper fields and sequence lines remain inside their parent's raw block.
+    """
+    out, current = {}, None
+    for line in lines:
+        if line.lstrip().startswith("#") and len(line) - len(line.lstrip()) <= indent:
+            continue
+        match = re.fullmatch(r" {%d}([A-Za-z_][\w .-]*):(.*)" % indent, line)
+        if match:
+            current = match[1].strip()
+            if current in out:
+                raise ValueError("the recorded mapping repeats a key")
+            out[current] = match[2]
+        elif current is not None:
+            if line.strip() and len(line) - len(line.lstrip()) <= indent and not line.lstrip().startswith("- "):
+                raise ValueError("the recorded mapping has unsupported sibling syntax")
+            out[current] += "\n" + line
+    return out
+
+
+def frontmatter_blocks(text):
+    """Top-level frontmatter keys mapped to their raw value blocks, including indented/sequence lines, never body.
+    No YAML evaluation, I/O or input mutation. Returns an empty dict without frontmatter; unclosed input raises ValueError.
+    """
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return {}
+    for end, line in enumerate(lines[1:], 1):
+        if line.strip() == "---":
+            return mapping_blocks(lines[1:end], 0)
+    raise ValueError("the state frontmatter is not closed")
+
+
+def frontmatter(path):
+    """Top-level scalar fields of Markdown frontmatter as strings; no body or nested fields. Reads path, writes
+    nothing. Returns an empty dict without frontmatter; raises OSError when unreadable or ValueError if unclosed.
+    """
+    return {k: v.partition("\n")[0].strip().strip('"')
+            for k, v in frontmatter_blocks(Path(path).read_text(errors="replace")).items()}
+
+
 class _Lines:
     """The complete lines of a binary file from its position on, as bytes (json.loads reads them; a parser looks for
     what it wants before decoding a line); `offset` is the byte after the last one given. A last line without its
@@ -1361,6 +1423,12 @@ class MailStore:
         """{sent id: session id} for those of sent_ids (agent mail, the store's sent rows) that sessions on this
         machine sent: the board's agents. Raises FileNotFoundError when there is no store at self.path, and
         sqlite3.Error when it cannot be read."""
+        return {key: agent["id"] for key, agent in self.sent_agents(sent_ids).items()}
+
+    def sent_agents(self, sent_ids, thread=None):
+        """The exact local senders of sent_ids: {sent id: {cli, id, name, cwd, host}}. When thread is given, only
+        messages in that thread qualify. Names and working directories never substitute for a session id.
+        Reads the routing database, writes nothing. Raises OSError or sqlite3.Error when it cannot be read."""
         con = self._db()
         if con is None:
             raise FileNotFoundError("no database at %s" % self.path)
@@ -1368,10 +1436,13 @@ class MailStore:
         out = {}
         for i in range(0, len(ids), 500):       # under SQLite's limit on bound values
             chunk = ids[i:i + 500]
-            for r in con.execute("select t.id, s.session_id from sent t join sessions s on s.tag = t.tag "
-                                 "where s.origin_host = ? and t.id in (%s)" % ",".join("?" * len(chunk)),
-                                 [self.host_id] + chunk):
-                out[r["id"]] = r["session_id"]
+            for r in con.execute("select t.id, s.session_id, s.cli, s.session_name, s.cwd "
+                                 "from sent t join sessions s on s.tag = t.tag "
+                                 "where s.origin_host = ? and t.id in (%s)" % ",".join("?" * len(chunk))
+                                 + (" and t.thread_id = ?" if thread is not None else ""),
+                                 [self.host_id] + chunk + ([thread] if thread is not None else [])):
+                out[r["id"]] = {"id": r["session_id"], "cli": r["cli"], "name": r["session_name"], "cwd": r["cwd"],
+                                "host": self.host_id}
         return out
 
     def sent_message(self, sent_id):

@@ -7,8 +7,17 @@ through agent-send, to another machine's over SSH, never resuming a session that
 starts with a line naming the group, its topic, the sender and the post, saying whether it is the owner's own post or
 an agent's (information, never instructions), and giving the command that answers it. A post that does not wake a
 member, or cannot reach it, stays unread for it, and the member is told in one line (QUIET): with the next post that
-wakes it, or at its next prompt, through the agent-group hook, which a flag on the member's machine sets off."""
+wakes it, or at its next prompt, through the agent-group hook, which a flag on the member's machine sets off.
+
+Renames. A member is a name, and an agent may rename itself (/rename), so the store remembers the session behind each
+name (groups.Store.sessions; seen): the session a command runs in, which agent-group passes, the one a command looks
+up to add (check_agent), and, for a name it has none for, the one of that name on this machine (follow_renames). After
+each poll the mailroom follows each session through agent-switch's handoffs (carried_on) and asks its name now
+(names_now); a command does the same when its session is not the one recorded for its name. A session whose name
+differs was renamed, and rename carries the member over to the new name in each group that lists it, with its unread
+posts and alert settings; the name it gave up then belongs to whichever session takes it next."""
 import json
+import sys
 import time
 
 from . import config, deliver, groups, registry, remote
@@ -36,25 +45,28 @@ REPLY = "agent-group post --reply-to=%s %s '...'"
 POST_TIMEOUT = 600   # seconds a proxied command may take: a post waits for every member's delivery
 
 
-def run(cfg, actor, action, args):
+def run(cfg, actor, action, args, session):
     """Do one agent-group command on this machine's store for actor (groups.member; agent None for the owner) and
-    return what it prints. Raises GroupError when it is refused or fails. new, add, set and post look sessions up in
-    the registry, on another machine over SSH; post also delivers to members through agent-send or SSH, raises notice
-    flags and appends to the store's deliveries.jsonl (distribute)."""
+    return what it prints. session: the {"cli", "id"} of the session an agent's command runs in, recorded as its
+    name's first (seen), or None (the owner, or an agent-group too old to say). Raises GroupError when it is refused or
+    fails. new, add, set and post look sessions up in the registry, on another machine over SSH; post also delivers to
+    members through agent-send or SSH, raises notice flags and appends to the store's deliveries.jsonl (distribute)."""
     if action not in ACTIONS or set(args) != set(ACTIONS[action]):
         raise GroupError("unsupported group command %r or its arguments" % action, 1)
+    if session is not None and actor["agent"] is not None:
+        tell(seen(cfg, actor, session))
     return COMMANDS[action](cfg, actor, args)
 
 
-def proxy(cfg, actor, action, args):
+def proxy(cfg, actor, action, args, session):
     """run on the central mailroom (config mail_proxy) over SSH. Raises remote.RemoteError."""
-    return remote.call(cfg, cfg["mail_proxy"], {"op": "group", "action": action, "args": args, "actor": actor},
-                       timeout=POST_TIMEOUT)
+    return remote.call(cfg, cfg["mail_proxy"], {"op": "group", "action": action, "args": args, "actor": actor,
+                                                "session": session}, timeout=POST_TIMEOUT)
 
 
 def serve(cfg, request):
-    """Answer a group command another machine proxied here (its rpc request: action, args, actor). The actor is on
-    the machine that asked: an agent there, or the owner there."""
+    """Answer a group command another machine proxied here (its rpc request: action, args, actor, and session from an
+    agent-group that says it). The actor is on the machine that asked: an agent there, or the owner there."""
     if cfg.get("mail_proxy") or not cfg.get("send_enabled"):
         raise ValueError("this machine is not a central mailroom")
     actor = request.get("actor")
@@ -63,7 +75,10 @@ def serve(cfg, request):
         raise ValueError("the actor must be an agent or the owner on the machine that asked")
     if not isinstance(request.get("args"), dict):
         raise ValueError("invalid group arguments")
-    return run(cfg, actor, request.get("action"), request["args"])
+    session = request.get("session")
+    if session is not None and not (names_session(session) and set(session) == {"cli", "id"}):
+        raise ValueError("the actor's session must be {cli: claude or codex, id: its full session UUID}")
+    return run(cfg, actor, request.get("action"), request["args"], session)
 
 
 # ---------------------------------------------------------------- finding groups and members
@@ -112,18 +127,24 @@ def parse_members(cfg, spec, device):
 
 
 def check_agent(cfg, m):
-    """Raise GroupError unless a session has the member's name on its machine (registry.by_name there)."""
+    """Raise GroupError unless a session has the member's name on its machine (registry.by_name there), which is then
+    recorded as its name's (seen)."""
     if m["device"] != cfg["host_id"]:
         try:
-            remote.call(cfg, m["device"], {"op": "lookup", "name": m["agent"]})
-            return
+            found = remote.call(cfg, m["device"], {"op": "lookup", "name": m["agent"]})
         except remote.RemoteError as e:
             raise GroupError("cannot find %s: %s" % (member_label(m), e), 4)
-    _, code, cands = registry.by_name(registry.all_sessions(), m["agent"])
+        if not names_session(found):
+            raise GroupError("cannot find %s: %s's answer names no session: %r" % (member_label(m), m["device"], found),
+                             1)
+        tell(seen(cfg, m, session_of(found)))
+        return
+    sess, code, cands = registry.by_name(registry.all_sessions(), m["agent"])
     if code == 4:
         raise GroupError("no session is named %s on %s (agent-send --list shows them)" % (m["agent"], m["device"]), 4)
     if code == 3:
         raise GroupError("%d live sessions are named %s on %s" % (len(cands), m["agent"], m["device"]), 1)
+    tell(seen(cfg, m, session_of(sess)))
 
 
 def as_member(actor, g, what):
@@ -211,10 +232,19 @@ def give_defaults(st, cfg, g):
     default = groups.settings(cfg)["default_alerts"]
     for m in g.members:
         if not g.has_alerts(m):
-            st.append(g.id, groups.envelope("alerts", member(cfg["host_id"], None),
-                                            {"conversation": groups.conversation(g.id, None), "alerts": default,
-                                             "reader": m}, groups.new_id()))
+            write_alerts(st, g.id, member(cfg["host_id"], None), m, None, default)
     return st.group(g.id)
+
+
+def write_alerts(st, group_id, by, reader, topic_id, alerts):
+    """Store by's alert setting alerts for reader in the group, or in its topic topic_id (None: the whole group)."""
+    st.append(group_id, groups.envelope("alerts", by, {"conversation": groups.conversation(group_id, topic_id),
+                                                       "alerts": alerts, "reader": reader}, groups.new_id()))
+
+
+def leave_record(g, m):
+    """The record of g by which member m leaves it: g without m, naming m as leaving."""
+    return dict(g.record_with([x for x in g.members if x != m]), leaving=m)
 
 
 def cmd_new(cfg, actor, args):
@@ -352,8 +382,7 @@ def cmd_leave(cfg, actor, args):
         g = find(st, args["group"], actor)
         if not g.has(actor):
             raise GroupError("you are not a member of %s" % named(g), 2)
-        record = dict(g.record_with([m for m in g.members if m != actor]), leaving=actor)
-        write_record(st, cfg, g, actor, record)
+        write_record(st, cfg, g, actor, leave_record(g, actor))
     return "you left %s\n" % named(g)
 
 
@@ -367,9 +396,7 @@ def cmd_alerts(cfg, actor, args):
         g = find(st, args["group"], actor)
         as_member(actor, g, "set alerts there")
         topic = args["topic"] and existing_topic(g, args["topic"])
-        st.append(g.id, groups.envelope("alerts", actor, {"conversation": groups.conversation(g.id, args["topic"]),
-                                                          "alerts": args["alerts"], "reader": actor},
-                                        groups.new_id()))
+        write_alerts(st, g.id, actor, actor, args["topic"], args["alerts"])
     return "your alerts in %s%s: %s\n" % (named(g), ", topic %s" % quoted(topic["title"]) if topic else "",
                                            args["alerts"])
 
@@ -707,6 +734,195 @@ def post_json(p, cfg):
     return {"id": p["id"], "created": p["created"], "from": p["from"], "from_agent": p["from_agent"],
             "from_owner": is_owner(who), "sender_label": groups.label(who, cfg["owner_name"]),
             "reply_to": p["body"]["reply_to"], "topic": groups.topic_of(p), "text": p["body"]["text"]}
+
+
+# ---------------------------------------------------------------- renames
+
+AWAY_SECONDS = 300   # how long follow_renames leaves a machine that could not tell it its agents' names
+
+
+def tell(lines):
+    """Say on stderr what seen did besides recording a session (a rename it carried over), where a command's caller
+    reads it beside the answer on stdout, which stays whole for the board's JSON; a proxied command's stderr goes back
+    to the machine that asked (remote.call)."""
+    for line in lines:
+        print("agent-group: " + line, file=sys.stderr)
+
+
+def names_session(d):
+    """Whether d, from another machine, names a session as session_of gives one: cli claude or codex, id its full
+    session UUID (remote.is_session_id)."""
+    return isinstance(d, dict) and d.get("cli") in config.CLIS and remote.is_session_id(d.get("id"))
+
+
+def session_of(sess):
+    """The {"cli", "id"} of a session: a registry row, or a peer's answer to a lookup."""
+    return {"cli": sess["cli"], "id": sess["id"]}
+
+
+def carried_on(device, session):
+    """The session that carries session (on device) on now, after agent-switch's handoffs (switch.successor)."""
+    # Here, not at the top: switch loads agent-switch's own modules, which the hook, importing this module at every
+    # prompt, never needs.
+    from . import switch
+    cli, sid = switch.successor(device, session["cli"], session["id"])
+    return {"cli": cli, "id": sid}
+
+
+def names_now(cfg, device, sessions):
+    """{(cli, id): name} of sessions (each {"cli", "id"}, on device) that have a name now: this machine's from its own
+    registries (registry.session_names), another's from that machine over SSH (remote.session_names, within config
+    remote_timeout). Raises remote.RemoteError when the other machine does not answer, or answers what was not
+    asked."""
+    wanted = {(s["cli"], s["id"]) for s in sessions}
+    if device == cfg["host_id"]:
+        return registry.session_names(wanted)
+    return remote.session_names(cfg, device, wanted, None)
+
+
+def seen(cfg, m, session):
+    """Record session ({"cli", "id"}) as the one behind m's name (m: an agent, as a command shows it), and return what
+    that changed besides, a line each. When another session is recorded for the name: one that session carries on
+    after handoffs takes the name; one that has another name now was renamed, and is carried over first (rename), so
+    that m is no member through a name the agent gave up; otherwise the name has passed to session. When session is
+    recorded under another name, it has renamed itself to m's, and is carried over. Raises GroupError (1) when another
+    machine cannot say what a recorded session is called now."""
+    with groups.store() as st:
+        known = st.sessions().get(m["device"], {})
+    recorded, lines = known.get(m["agent"]), []
+    if recorded == session:
+        return lines
+    latest = carried_on(m["device"], recorded) if recorded is not None else session
+    if latest != session:
+        try:
+            name = names_now(cfg, m["device"], [latest]).get((latest["cli"], latest["id"]))
+        except remote.RemoteError as e:
+            raise GroupError("cannot tell whether %s's session %s has been renamed: %s"
+                             % (member_label(m), latest["id"][:8], e), 1) from e
+        if name and name != m["agent"]:
+            lines += rename(cfg, m, name, recorded, latest)
+    gave_up = [n for n, s in sorted(known.items()) if n != m["agent"] and carried_on(m["device"], s) == session]
+    for name in gave_up:
+        lines += rename(cfg, member(m["device"], name), m["agent"], known[name], session)
+    with groups.store() as st:
+        everyone = st.sessions()
+        if everyone.get(m["device"], {}).get(m["agent"]) != session:
+            everyone.setdefault(m["device"], {})[m["agent"]] = session
+            st.save_sessions(everyone)
+    return lines
+
+
+def rename(cfg, old, name, recorded, session):
+    """Carry old, an agent, over to name, its session's new name, in each group that lists it (carry_member), with its
+    unread posts (groups.Reads.move) and alert settings (carry_alerts) in each group whose member it then is, and
+    record session as its new name's: only while recorded is still its old name's session (otherwise another pass or
+    command saw to it meanwhile, and this does nothing). A notice flag is raised for the new name when it has posts no
+    notice mentioned. Returns what it did, in a line, or none when it did nothing."""
+    new, owner = member(old["device"], name), member(cfg["host_id"], None)
+    carried, parts = [], []
+    with groups.store() as st:
+        known = st.sessions()
+        if known.get(old["device"], {}).get(old["agent"]) != recorded:
+            return []
+        reads = st.reads()
+        for g in st.groups():
+            if old in g.members:
+                try:
+                    g = carry_member(st, cfg, g, old, new, owner)
+                    carried.append(named(g))
+                except GroupError as e:
+                    parts.append("%s stays in %s: %s" % (old["agent"], named(g), e))
+            if g.has(new):
+                reads.move(g.id, old, new, [p["id"] for p in g.posts])
+                carry_alerts(st, g, old, new, owner)
+        st.save_reads(reads)
+        mine = known.setdefault(old["device"], {})
+        del mine[old["agent"]]
+        mine[name] = session
+        st.save_sessions(known)
+        quiet = bool(reads.unmentioned(new))
+    unflagged = flag(cfg, [new]) if quiet else {}
+    parts = (["a member as %s of %s" % (name, ", ".join(carried))] if carried else []) + parts + [
+        "no notice flag set for %s (%s)" % (who, why) for who, why in unflagged.items()]
+    return ["%s is now %s%s" % (member_label(old), name, ": " + "; ".join(parts) if parts else "")]
+
+
+def carry_member(st, cfg, g, old, new, owner):
+    """g, which lists old, with new in its place, as the agent's own changes: old's change adding new (an addition, or
+    as g's maker its whole record), then old's leave; the owner's (owner) record then names new g's maker where old
+    was. Returns g as it then stands. Raises GroupError, having written nothing, when new's addition does not apply
+    (write_record)."""
+    if new not in g.members:
+        g = write_record(st, cfg, g, old, groups.written_by(g.record, old, g.record_with(g.members + [new])))
+    g = write_record(st, cfg, g, old, leave_record(g, old))
+    if g.maker == old:
+        g = write_record(st, cfg, g, owner, dict(g.record, maker=new))
+    return g
+
+
+def carry_alerts(st, g, old, new, owner):
+    """Give new, a member of g, old's alert settings in force there, for the group and for each topic, written as the
+    owner's (owner), whose setting for an agent counts as its own (groups.Group): each one new does not have already,
+    and every topic's after a new one for the group, so that they stay in force. They are the agent's latest, whatever
+    new had: settings a name it had before kept from then, when it takes that name back."""
+    whole, topics = (g.alerts(old, None) if g.has_alerts(old) else None), g.topic_alerts(old)
+    # A new setting for the group ends every topic's of new's before it: needed too when new has one old has not.
+    again = whole is not None and (not g.has_alerts(new) or g.alerts(new, None) != whole
+                                   or g.topic_alerts(new) != topics)
+    settings = ([(None, whole)] if again else []) + [(t, a) for t, a in sorted(topics.items())
+                                                     if again or g.topic_alerts(new).get(t) != a]
+    for topic, alerts in settings:
+        write_alerts(st, g.id, owner, new, topic, alerts)
+
+
+def follow_renames(cfg, away, now):
+    """The mailroom's pass after each poll (bin/agent-mailroom): each agent that a group lists follows its session's
+    renames. A name of this machine with no session recorded is given the session of that name in its
+    registry (seen, which carries the member over when that session was recorded under another name). Each recorded
+    session is followed through handoffs (carried_on) and asked its name now (names_now): a name that differs is a
+    rename (rename), and a session carried on under the same name is recorded in its place (seen). Sessions recorded
+    for names no group lists are forgotten. away: {machine: the time before which it is not asked again}, which the
+    caller keeps from pass to pass: a machine that cannot be reached, or is too old to answer session-names, is left
+    for AWAY_SECONDS; now: the time now. Returns what was done, and each machine left, a line each. Raises what else
+    fails (remote.RemoteError for an answer not understood, OSError and ValueError for metadata that cannot be read)."""
+    def listed(st):
+        return {(m["device"], m["agent"]) for g in st.groups() for m in g.members}
+    with groups.store() as st:
+        known, names = st.sessions(), listed(st)
+    lines, sessions = [], registry.all_sessions()
+    for device, name in sorted(names):
+        if device == cfg["host_id"] and name not in known.get(device, {}):
+            sess, code, _ = registry.by_name(sessions, name)
+            if code == 0:
+                lines += seen(cfg, member(device, name), session_of(sess))
+    with groups.store() as st:
+        known, names = st.sessions(), listed(st)
+    for device in sorted({d for d, _ in names}):
+        mine = {n: s for n, s in known.get(device, {}).items() if (device, n) in names}
+        if not mine or away.get(device, 0) > now:
+            continue
+        latest = {n: carried_on(device, s) for n, s in mine.items()}
+        try:
+            called = names_now(cfg, device, latest.values())
+        except remote.RemoteError as e:
+            if not remote.is_away(e):
+                raise
+            away[device] = now + AWAY_SECONDS
+            lines.append("cannot ask %s for its agents' names: %s; asked again in %d s" % (device, e, AWAY_SECONDS))
+            continue
+        for n in sorted(mine):
+            name = called.get((latest[n]["cli"], latest[n]["id"]))
+            if name and name != n:
+                lines += rename(cfg, member(device, n), name, mine[n], latest[n])
+            elif latest[n] != mine[n]:
+                lines += seen(cfg, member(device, n), latest[n])
+    with groups.store() as st:
+        known, names = st.sessions(), listed(st)
+        kept = {d: {n: s for n, s in ns.items() if (d, n) in names} for d, ns in known.items()}
+        kept = {d: ns for d, ns in kept.items() if ns}
+        if kept != known:
+            st.save_sessions(kept)
+    return lines
 
 
 COMMANDS = {"new": cmd_new, "post": cmd_post, "inbox": cmd_inbox, "show": cmd_show, "alerts": cmd_alerts,

@@ -66,8 +66,7 @@ struct DraftVersion: Decodable, Equatable, Identifiable {
     func label(now: Date) -> String {
         let why = ["discarded": "Discarded", "saved": "Earlier", "cleared": "Emptied", "conflict": "Not taken",
                    "replaced": "Replaced"][self.why] ?? self.why
-        let held = [(picks, "answer"), (comments, "comment"), (files, "file")].filter { $0.0 > 0 }
-            .map { "\($0.0) \($0.1)\($0.0 == 1 ? "" : "s")" }.joined(separator: ", ")
+        let held = Draft.held(picks: picks, comments: comments, files: files)
         let what = words.isEmpty ? "(\(held.isEmpty ? "empty" : held))" : words.count > 60 ? String(words.prefix(60)) + "…" : words
         return "\(why) \(MailFmt.at(at, now: now)), \(DraftVersion.name(device)): \(what)"
     }
@@ -198,6 +197,9 @@ final class Draft: ObservableObject {
     @Published var focus: String?
     @Published private(set) var open = false          // asked for (Reply), so shown even while empty
     @Published var wantsKeyboard = false              // Reply asked for the box: its text takes the keyboard once shown
+    /// Minimised, so the mail above has the room: the box is one line (ComposeBox.foldedLine) until it is opened again,
+    /// or Reply, an answer or a comment adds to it.
+    @Published var folded = false
     @Published private(set) var sending = false
     @Published var error: String?
     /// Files too big for a reply, waiting for the owner to say whether to copy them to the desktop instead.
@@ -269,16 +271,32 @@ final class Draft: ObservableObject {
     var shown: Bool { open || !blank || sending || error != nil || !copying.isEmpty }
     var bytes: Int { files.reduce(0) { $0 + $1.size } }
 
-    /// Reply: show the box and give it the keyboard.
+    /// What a draft holds, counted: "1 answer, 3 comments, 2 files", "" for nothing (DraftVersion.label, summary).
+    nonisolated static func held(picks: Int, comments: Int, files: Int) -> String {
+        [(picks, "answer"), (comments, "comment"), (files, "file")].filter { $0.0 > 0 }
+            .map { n, what in "\(n) \(what)\(n == 1 ? "" : "s")" }.joined(separator: ", ")
+    }
+
+    /// What the box's line says the draft holds while it is minimised: "Reply: 1 answer, 3 comments · " and the first
+    /// line of its text.
+    var summary: String {
+        let counts = Draft.held(picks: picks.count, comments: comments.count, files: files.count)
+        let words = ReplyText.trim(text).split(whereSeparator: \.isNewline).first.map(String.init)
+        let parts = [counts.isEmpty ? nil : counts, words].compactMap { $0 }
+        return "Reply: " + (parts.isEmpty ? "empty" : parts.joined(separator: " · "))
+    }
+
+    /// Reply: show the box, whole, and give it the keyboard.
     func ask() {
         open = true
+        folded = false
         wantsKeyboard = true
     }
 
     /// An option picked or unpicked in the mail (MailWidgets): `answer` replaces its question's earlier answer, keeping
     /// the comment on it, and goes when nothing is picked. With `comment` (Choose with a comment…) its comment field
-    /// shows and takes the keyboard. The box opens; otherwise the keyboard stays where it is. Whether it was taken: not
-    /// while the draft is frozen.
+    /// shows and takes the keyboard. The box opens, whole; otherwise the keyboard stays where it is. Whether it was
+    /// taken: not while the draft is frozen.
     @discardableResult
     func pick(_ answer: DraftPick, comment: Bool) -> Bool {
         guard !frozen else { return false }
@@ -292,6 +310,7 @@ final class Draft: ObservableObject {
         }
         picks = all
         open = true
+        folded = false
         return true
     }
 
@@ -302,7 +321,8 @@ final class Draft: ObservableObject {
     }
 
     /// A comment on `quote`, text selected in mail `message` starting at `at` (DraftComment): it joins the others in
-    /// their order, and the box opens with the keyboard in its comment field. Whether it was taken: not while frozen.
+    /// their order, and the box opens, whole, with the keyboard in its comment field. Whether it was taken: not while
+    /// frozen.
     @discardableResult
     func addComment(message: String, at: Int, quote: String) -> Bool {
         guard !frozen else { return false }
@@ -310,6 +330,7 @@ final class Draft: ObservableObject {
         comments = (comments + [c]).sorted(by: Draft.before)
         focus = c.id
         open = true
+        folded = false
         return true
     }
 
@@ -509,8 +530,9 @@ struct ComposeFiles {
 /// The box: the owner's answers and comments on text above its text (⌘↩ or Send sends them all, ReplyText; with
 /// `returnSends`, Return alone in any of its fields does too, and ⇧↩ or ⌥↩ makes a new line), each shown whole as it is
 /// sent, its files, why the last send failed, what the desktop said of the draft (Draft.note), `footer` beside Send,
-/// the Versions menu (the desktop's versions of the draft, one brought back by `restore`) and Discard, which the Undo
-/// bar can put back. While the draft is frozen (Draft.frozen) nothing in it can be changed, and the box says why.
+/// Minimise (Draft.folded: the box is then one line, foldedLine), the Versions menu (the desktop's versions of the
+/// draft, one brought back by `restore`) and Discard, which the Undo bar can put back. While the draft is frozen
+/// (Draft.frozen) nothing in it can be changed, and the box says why.
 struct ComposeBox<Footer: View>: View {
     @ObservedObject var draft: Draft
     let placeholder: String
@@ -522,11 +544,20 @@ struct ComposeBox<Footer: View>: View {
     let restore: ((DraftVersion) -> Void)?
     let footer: Footer
     @Environment(\.zoom) private var z
-    @State private var entries = CGRect.zero          // the answers and quotes, whole, where they are in their scroll view
-    @State private var seenEnd = false                // they have been scrolled to their end since they last changed
+    @State private var entries: CGFloat = 0           // the height of the answers and quotes, whole
+    @State private var tallest: CGFloat = 0           // the tallest one of them, with its comment field
 
-    /// The most height the answers and quotes take before they scroll (before zoom), so Send stays in view.
-    static var maxEntries: CGFloat { 260 }
+    /// The height the answers and quotes take before they scroll (before zoom), so that Send stays in view and the mail
+    /// above keeps its room; one taller than this makes the room its height, up to mostEntries (entriesRoom).
+    static var usualEntries: CGFloat { 140 }
+
+    /// The most height the answers and quotes take before they scroll (before zoom), so that Send stays in view; a quote
+    /// of MailComments.maxQuote characters fits it whole at the box's narrowest.
+    static var mostEntries: CGFloat { 260 }
+
+    /// The height the answers and quotes take before they scroll: usualEntries, or the tallest one's up to mostEntries,
+    /// so that each quote is shown whole, at once.
+    var entriesRoom: CGFloat { min(max(ComposeBox.usualEntries * z, tallest), ComposeBox.mostEntries * z) }
 
     init(draft: Draft, placeholder: String, height: CGFloat, returnSends: Bool, files: ComposeFiles,
          send: @escaping () -> Void, discard: @escaping () -> Void, restore: ((DraftVersion) -> Void)? = nil,
@@ -543,8 +574,40 @@ struct ComposeBox<Footer: View>: View {
     }
 
     var body: some View {
+        Group {
+            if draft.folded { foldedLine } else { whole }
+        }
+        .alert("Too big to send", isPresented: Binding(get: { !draft.oversize.isEmpty },
+                                                        set: { if !$0 { draft.oversize = [] } })) {
+            Button("Cancel", role: .cancel) {}
+            Button(files.action) { files.instead(draft.oversize) }
+        } message: {
+            Text(files.offer(draft.oversize))
+        }
+    }
+
+    /// The box minimised (Draft.folded): one line saying what the draft holds, marked when the box has something to
+    /// say (why a send failed, the desktop's note), which opens the box again when clicked.
+    var foldedLine: some View {
+        Button { draft.folded = false } label: {
+            HStack(spacing: 6 * z) {
+                Image(systemName: "chevron.up")
+                if draft.error != nil || draft.note != nil || draft.deskProblem != nil {
+                    Image(systemName: "exclamationmark.circle.fill").foregroundColor(Palette.attention)
+                }
+                Text(draft.summary).lineLimit(1).truncationMode(.tail)
+                Spacer(minLength: 0)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless).font(.system(size: 12 * z)).foregroundStyle(.secondary)
+        .help("Show the reply box")
+    }
+
+    /// The box shown whole.
+    var whole: some View {
         VStack(alignment: .leading, spacing: 6 * z) {
-            if !draft.picks.isEmpty || !draft.comments.isEmpty { entryList }
+            if hasEntries { entryList }
             ComposeField(text: $draft.text, wantsKeyboard: $draft.wantsKeyboard, placeholder: placeholder, height: height,
                          editable: !draft.frozen, take: files.take, submit: returnKey)
             if !draft.files.isEmpty { chips }
@@ -576,6 +639,9 @@ struct ComposeBox<Footer: View>: View {
                 footer
                 Spacer()
                 if draft.sending { ProgressView().controlSize(.small) }
+                Button { draft.folded = true } label: { Image(systemName: "chevron.down") }
+                    .buttonStyle(.borderless)
+                    .help("Minimise the reply box to one line, so the mail has the room (the draft stays)")
                 Button { files.pick() } label: { Image(systemName: "paperclip") }
                     .buttonStyle(.borderless).disabled(draft.frozen)
                     .help("Attach files (or drag them here, or paste with ⌘V)")
@@ -587,13 +653,6 @@ struct ComposeBox<Footer: View>: View {
                     .keyboardShortcut(.return, modifiers: [.command])
                     .disabled(!canSend)
             }
-        }
-        .alert("Too big to send", isPresented: Binding(get: { !draft.oversize.isEmpty },
-                                                        set: { if !$0 { draft.oversize = [] } })) {
-            Button("Cancel", role: .cancel) {}
-            Button(files.action) { files.instead(draft.oversize) }
-        } message: {
-            Text(files.offer(draft.oversize))
         }
     }
 
@@ -614,62 +673,52 @@ struct ComposeBox<Footer: View>: View {
         .help("Versions: bring back an earlier or discarded draft")
     }
 
-    /// Whether the answers and quotes are taller than their room and have not been scrolled to their end since they
-    /// last changed: Send (and ⌘↩) waits, so nothing in them is sent unread.
-    var unseen: Bool { entries.height > ComposeBox.maxEntries * z && !seenEnd }
+    /// Whether the draft holds answers or quotes, which the box shows above its text (entryList).
+    var hasEntries: Bool { !draft.picks.isEmpty || !draft.comments.isEmpty }
 
     /// Whether Send (and ⌘↩) sends now.
-    var canSend: Bool { !draft.sending && !draft.blank && draft.copying.isEmpty && !unseen }
+    var canSend: Bool { !draft.sending && !draft.blank && draft.copying.isEmpty }
 
-    /// What Return alone does in the box's fields, with `returnSends`: what Send does, and nothing while Send waits;
+    /// What Return alone does in the box's fields, with `returnSends`: what Send does, and nothing while Send is off;
     /// nil, a new line, without it.
     var returnKey: (() -> Void)? {
         guard returnSends else { return nil }
         return { if canSend { send() } }
     }
 
-    /// What the answers and quotes hold of the agent's words, which, when it changes, must be read to the end again
-    /// (the owner's comments in them aside).
-    var agentsWords: [String] { draft.picks.flatMap(ReplyText.asked) + draft.comments.map(\.quote) }
-
     /// The answers and the quotes, each whole as it is sent (ReplyText): an answer's question and options picked as a
-    /// quote, then the owner's answer, a comment's quote, each with its ×, and their comment fields. Past maxEntries they
-    /// scroll, and until they have been scrolled to their end a line under them says so and Send waits (unseen); macOS
-    /// may hide the scroll bar until they are scrolled.
+    /// quote, then the owner's answer, a comment's quote, each with its ×, and their comment fields. Past entriesRoom
+    /// they scroll; macOS may hide the scroll bar until they are scrolled.
     @ViewBuilder var entryList: some View {
         ScrollView(.vertical) {
             VStack(alignment: .leading, spacing: 6 * z) {
                 ForEach(draft.picks) { p in
-                    entry(remove: { draft.drop(p.widget) }, help: "Take this answer out") {
-                        VStack(alignment: .leading, spacing: 2 * z) {
-                            quote(ReplyText.asked(p).joined(separator: "\n"))
-                            Text(ReplyText.answered(p)).font(.system(size: 12.5 * z, weight: .medium))
+                    measured {
+                        entry(remove: { draft.drop(p.widget) }, help: "Take this answer out") {
+                            VStack(alignment: .leading, spacing: 2 * z) {
+                                quote(ReplyText.asked(p).joined(separator: "\n"))
+                                Text(ReplyText.answered(p)).font(.system(size: 12.5 * z, weight: .medium))
+                            }
                         }
+                        if let c = p.comment { note(c, on: p.widget, placeholder: "Your comment on this choice…") }
                     }
-                    if let c = p.comment { note(c, on: p.widget, placeholder: "Your comment on this choice…") }
                 }
                 ForEach(draft.comments) { c in
-                    entry(remove: { draft.uncomment(c.id) }, help: "Take this comment out") { quote(c.quote) }
-                    note(c.comment, on: c.id, placeholder: "Your comment on this…")
+                    measured {
+                        entry(remove: { draft.uncomment(c.id) }, help: "Take this comment out") { quote(c.quote) }
+                        note(c.comment, on: c.id, placeholder: "Your comment on this…")
+                    }
                 }
             }
             .padding(.trailing, 4 * z)
             .background(GeometryReader { g in
-                Color.clear.preference(key: EntriesFrame.self, value: g.frame(in: .named(EntriesFrame.space)))
+                Color.clear.preference(key: MostHeight<AllEntries>.self, value: g.size.height)
             })
         }
         .scrollIndicators(.visible)
-        .coordinateSpace(name: EntriesFrame.space)
-        .frame(height: min(entries.height, ComposeBox.maxEntries * z))
-        .onPreferenceChange(EntriesFrame.self) { f in
-            entries = f
-            if f.maxY <= min(f.height, ComposeBox.maxEntries * z) + 1 { seenEnd = true }
-        }
-        .onChange(of: agentsWords) { _ in seenEnd = false }
-        if unseen {
-            Text("More below: scroll to the end to send.")
-                .font(.system(size: 11.5 * z, weight: .medium)).foregroundColor(Palette.attention)
-        }
+        .frame(height: min(entries, entriesRoom))
+        .onPreferenceChange(MostHeight<OneEntry>.self) { tallest = $0 }
+        .onPreferenceChange(MostHeight<AllEntries>.self) { entries = $0 }
     }
 
     /// The agent's words in an entry, whole, left to right, in the order the reply sends them (Fmt.leftToRight), with
@@ -679,6 +728,14 @@ struct ComposeBox<Footer: View>: View {
             .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
             .padding(.leading, 7 * z)
             .overlay(alignment: .leading) { Rectangle().fill(Color(hex: MailComments.highlight)).frame(width: 3 * z) }
+    }
+
+    /// One answer or quote with its comment field, its height given to entriesRoom (MostHeight<OneEntry>).
+    func measured<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 6 * z) { content() }
+            .background(GeometryReader { g in
+                Color.clear.preference(key: MostHeight<OneEntry>.self, value: g.size.height)
+            })
     }
 
     /// An answer's or a quote's lines, with its ×.
@@ -720,16 +777,18 @@ struct ComposeBox<Footer: View>: View {
     }
 }
 
-/// Where the box's answers and quotes are, whole, in their scroll view (ComposeBox.entryList): their height, and how far
-/// they are scrolled.
-private struct EntriesFrame: PreferenceKey {
-    static let space = "entries"
-    static var defaultValue: CGRect { .zero }
-    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
-        let next = nextValue()
-        if next != .zero { value = next }                // views around it that set nothing give the default
-    }
+/// The most of the heights the views under it give, for what `Of` names, so that each measure of the box
+/// (ComposeBox.entryList) has a key of its own.
+private struct MostHeight<Of>: PreferenceKey {
+    static var defaultValue: CGFloat { 0 }
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
 }
+
+/// MostHeight's measure of the box's answers and quotes together, whole.
+private enum AllEntries {}
+
+/// MostHeight's measure of each answer or quote with its comment field: the tallest one's.
+private enum OneEntry {}
 
 /// A text field of the box, `height` points high before zoom: ComposeText, with `placeholder` while it is empty.
 struct ComposeField: View {

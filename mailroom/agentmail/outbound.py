@@ -13,6 +13,7 @@ import base64
 import functools
 import html as htmllib
 import json
+import math
 import os
 import re
 import secrets
@@ -244,7 +245,11 @@ def attach(msg, files):
 # SECURITY_ALERTS and PERSONAL_MAIL. fast_minutes: how long fast mode on a thread (agentmail/fastmode.py) lasts after it is
 # switched on, or after the owner's last message in the thread. With Gmail off (config "gmail": false) the first three are taken as
 # "local", None and [] whatever config says (mailbox_settings; gmail_ignored lists what it says in vain).
-MAILBOX_DEFAULTS = {"owner_delivery": "gmail", "nudge_minutes": None, "gmail_alerts": [], "fast_minutes": 5}
+# remote_names_seconds: how long the Mail tab keeps another machine's agent names before asking it again;
+# remote_names_retry_seconds: how long after it could not be reached; remote_names_timeout: how long one ask may take
+# (seconds, at most config remote_timeout; mailbox.refresh_sender_names).
+MAILBOX_DEFAULTS = {"owner_delivery": "gmail", "nudge_minutes": None, "gmail_alerts": [], "fast_minutes": 5,
+                    "remote_names_seconds": 5, "remote_names_retry_seconds": 30, "remote_names_timeout": 1}
 OWNER_DELIVERIES = ("gmail", "local")
 
 # Every kind of alert or notice the owner is sent, and what it tells: the mailroom's own and agent-failover's
@@ -299,7 +304,9 @@ def mailbox_settings(cfg):
     """MAILBOX_DEFAULTS with config "mailbox" over them, as they take effect: with Gmail off (config.gmail_on),
     owner_delivery "local", nudge_minutes None and gmail_alerts [] whatever config says. Raises ValueError on an
     owner_delivery that does not exist, a nudge_minutes that is neither null nor a whole number of minutes, a
-    fast_minutes that is not one, or a gmail_alerts that is not a list of ALERT_KINDS, Gmail on or off."""
+    fast_minutes that is not one, a gmail_alerts that is not a list of ALERT_KINDS, Gmail on or off, or a
+    remote_names_seconds or remote_names_retry_seconds that is negative or a remote_names_timeout that is not
+    positive."""
     s = dict(MAILBOX_DEFAULTS, **(cfg.get("mailbox") or {}))
     if s["owner_delivery"] not in OWNER_DELIVERIES:
         raise ValueError("config mailbox.owner_delivery must be one of %s, not %r"
@@ -313,6 +320,12 @@ def mailbox_settings(cfg):
     if not isinstance(kinds, list) or not all(isinstance(k, str) and k in ALERT_KINDS for k in kinds):
         raise ValueError("config mailbox.gmail_alerts must be a list of alert kinds (%s), not %r"
                          % (", ".join(ALERT_KINDS), kinds))
+    for key in ("remote_names_seconds", "remote_names_retry_seconds", "remote_names_timeout"):
+        value = s[key]
+        if (isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
+                or value < 0 or (key == "remote_names_timeout" and value == 0)):
+            raise ValueError("config mailbox.%s must be finite and %s" % (
+                key, "positive" if key == "remote_names_timeout" else "nonnegative"))
     if not config.gmail_on(cfg):
         s.update(owner_delivery="local", nudge_minutes=None, gmail_alerts=[])
     return s

@@ -581,6 +581,21 @@ flags on each thread (read, archived, snoozed), and the tab reads and changes th
 `agent-mail mailbox`, which runs on the Linux box (the board calls it over its SSH stream). The mailroom
 side needs no credentials.
 
+**Sender names.** A thread shows each agent under the name its session has now, after any `/rename`, matched by
+machine, CLI and full session id, so mail sent before a rename shows the new name too. Names come from each CLI's
+own records: Claude Code's session registry and, for a session that has exited, the rename records in its
+transcript; Codex's thread-name index (archived threads included). This machine's are read in a batch; another
+machine's through its read-only `session-names` RPC over SSH. The store remembers each name it sees, so when a
+CLI's records are gone the last known name stays (or the session id prefix for an agent never named). A machine
+that is offline, not configured or too old to answer keeps its last known names, and the reason is printed on
+stderr; any other error reading names stops the read. The stored mail, its text and its reply routes never change,
+and group and mailroom senders keep their own labels. Reads of another machine's names share a lease kept in the
+database, so several `list` and `show` calls in a row ask over SSH once: config `mailbox.remote_names_seconds`
+(5) is how long names read are reused, `remote_names_retry_seconds` (30) how long after a machine could not be
+reached, and `remote_names_timeout` (1, at most `remote_timeout`) how long one ask may take. The intervals may be
+0 (ask on every read); the timeout must be positive. The counts in `summary`, `sync` and the check that a thread
+can be answered read only the store, never names over SSH.
+
 **The message store.** Every mail `outbound.transmit` sends or keeps (a send, a reply, a held draft the
 watchdog sends, `--unrouted` mail, a group's mail to the owner, and the mailroom's own alerts) is written,
 exactly as it is (or would be) handed to Gmail, to
@@ -629,7 +644,10 @@ agent-mail mailbox summary                   # the counts, and agent mail to the
   `--query` wants every word somewhere in the thread's subjects, its agents' names or its text. Each
   list object (in `list`, `mark`, `show`, `fast` and `researcher`) has `fast`: null, or the thread's
   [fast mode](#fast-mode); and `researcher`: null, or the [Researcher switch](#researcher-mode) of its
-  routed agent.
+  routed agent. Its `sender_names` lists the [current label](#the-mail-tabs-mailbox) of each distinct sender
+  (one per reply tag), in order of first appearance, leaving out the owner's own mail; two senders with the same
+  label are both listed. `agents` is the same labels without repeats. A client compares `sender_names` to know a
+  thread's messages need refreshing after a rename, even when its newest mail and counts are unchanged.
 - `mark --upto` is the newest agent mail id the tab showed; `read`, `archive` and `snooze` need it, and
   `snooze` needs `--until` in the future.
 - `sync` is given the Message-IDs of the agent mail in the owner's Gmail inbox and of that unread there.
@@ -900,11 +918,23 @@ agent-group hide|unhide GROUP --as owner  # the owner only
   session on the machine the command was typed on; `HOST` is one of the owner's machines (config `host_id` and the
   keys of `remote_hosts`). A new member must be a session in that machine's registry, live or not. GROUP is a
   group's id, or 4 or more of its first characters or its title among your groups.
-- **Renaming a member.** A member is a name, and the group does not follow a rename (`/rename`): from then on its
-  posts to the old name stay unread, each post's output and `deliveries.jsonl` say `kept unread: no session is named
-  OLD`, and agent-group no longer counts the renamed session as a member. A member adds the new name, and the maker
-  or the owner removes the old. A session that keeps its name keeps its groups, also through `agent-switch` and
-  `agent-failover`, which keep the name.
+- **Renaming a member.** An agent that renames itself (`/rename` in Claude Code or Codex) stays in its groups under
+  its new name. The Linux box remembers the session behind each member's name in `groups/sessions.json`: the session
+  each agent-group command runs in (the hook's notices too), the one `new`, `add` or `set` looks up to add, and, for
+  a name it has none for, the session of that name in the Linux box's registry. After each poll the mailroom follows
+  each recorded session through `agent-switch` handoffs (`successions.jsonl`, [Switching an
+  agent](#switching-an-agent-cli-login-model-effort)) and asks its name now: on the Linux box from the registries,
+  from another machine over SSH (its `session-names` RPC). A machine that cannot be reached, or is too old to answer,
+  is asked again 5 minutes later. A command whose session is not the one recorded for its name checks the same at
+  once. When the name has changed, the member is carried over in every group that lists it, as its own change: under
+  its old name it adds its new one, then leaves. Its unread posts go with it, among them those kept unread while it
+  was being renamed (`kept unread: no session is named OLD`), with a notice at its next prompt. So do its alert
+  settings, for the group and for each topic, replacing any that a name it takes back still had from before. Where
+  it was the group's maker, the new name becomes the maker. A group the new name cannot join (a full one) keeps the
+  old name, and the mailroom's log says so. The name given up passes to the next session that takes it, which is not
+  the member. The board's sub-group chats end up the same either way: its `set --with` of the new name changes
+  nothing once the rename is carried over, and its lookup of the new name carries it over first. A session that
+  keeps its name keeps its groups, also through `agent-switch` and `agent-failover`.
 - **Who may do what.** The owner makes and changes any group. An agent makes only a group that includes itself
   (`new` adds the caller), and changes one whole (rename it, take others out) only if it made it and is still a
   member. Any other member may only add agents (`add`, or a `set` that only adds), which is written as an addition
@@ -975,8 +1005,8 @@ agent-group hide|unhide GROUP --as owner  # the owner only
   record's id breaking ties (`groups.fold`, `groups.step`); a record that does not apply is kept, and changes
   nothing. An agent's join writes its default alert setting as a record of the owner's, the owner's choice of
   default. The Linux box keeps each group's records in `~/.local/state/agent-mail/groups/records/<GROUP>.jsonl`,
-  each agent's unread posts in `groups/reads.json` and the delivery log in `groups/deliveries.jsonl`, under one lock
-  (`groups/.lock`).
+  each agent's unread posts in `groups/reads.json`, the session behind each member's name in `groups/sessions.json`
+  and the delivery log in `groups/deliveries.jsonl`, under one lock (`groups/.lock`).
 
 ### The board's interface
 
@@ -1297,13 +1327,19 @@ the options its claude command lines end with (`accounts.launch_args`). An unkno
   billed it). So its login's usage is read for it: when a fresh reading says a window counted for its model
   is used up, an idle agent moves to the next place with headroom, as a limit would move it, but with no
   prompt: it just waits there for its next input. It records that window's reset, so it comes back after it
-  and not before. It goes only where there is headroom, never where it would bill extra usage before it has
-  work; with none, it stays. A login whose usage read failed moves nothing, nor does one under its
-  `min_remaining` but not used up. Idle agents are looked at at least every 10 minutes.
+  and not before, unless the login resets early (below). It goes only where there is headroom, never where it
+  would bill extra usage before it has work; with none, it stays. A login whose usage read failed moves
+  nothing, nor does one under its `min_remaining` but not used up. Idle agents are looked at at least every 10
+  minutes.
 - **Moving it up.** Once the limit (or used-up window) that moved it off its first login and model has
   reset, an idle agent (5 minutes with no turn, no background shell, no dialog) moves to the first place with
   headroom earlier in the order than where it is, however it got there; one switched by hand
-  (`agent-switch`) only back to where failover took it from. A busy agent is never interrupted.
+  (`agent-switch`) only back to where failover took it from. It has reset when its recorded reset time has
+  passed, or earlier when a fresh reading showed the first login used up for the agent's model (`agent-usage`'s
+  "out") as the agent left it and a fresh reading now has room: usage falls only when a window resets, so this
+  catches a reset bought mid-week, which leaves the window's reset time unchanged. An agent that left a login not
+  yet read as used up (its limit came before the reading showed it) waits for the recorded time, so that it cannot
+  bounce back onto the limit. A busy agent is never interrupted.
   `failover.switch_back: false` turns off every idle move (up, back, off a used-up login), so that only a
   limit moves an agent. At most 3 idle moves run in one pass (`failover.idle_moves_per_pass`); the rest are
   decided again at the next pass, 20 s later.
@@ -1343,7 +1379,12 @@ agent-switch NAME --to codex --force   # a busy agent is only switched with --fo
 - **Claude Code <-> Codex**: a handoff, because one CLI cannot continue the other's conversation. The
   new CLI starts in the same pane and folder with a brief pointing at a handoff record in
   `~/.local/state/agent-switch/` (the original brief, a condensed record of the conversation and any
-  background commands still running). The agent's mail routing tags move to the new session.
+  background commands still running). The agent's mail routing tags move to the new session. Once the new
+  session has appeared, one line is appended to `~/.local/state/agent-switch/successions.jsonl` (owner-only, never
+  rotated), which the agent board reads to keep the agent's tile in its group, and the group chats to keep it a
+  member ([Groups](#groups), "Renaming a member"):
+  `{"at": UNIX_SECONDS, "host": HOST_ID, "name": NAME, "from": {"cli": "claude"|"codex", "id": OLD_ID}, "to": {"cli": ..., "id": NEW_ID}}`.
+  A switch within one CLI keeps the session id and adds no line.
 - **Models and efforts** come from the CLIs themselves (Claude Code's answer per login, cached for a
   day, and Codex's model cache).
 - A switch by hand clears agent-failover's record for the agent, so it is never moved back over the
@@ -1671,7 +1712,7 @@ other keys' defaults:
 | `groups` | `{}` | Group chat settings (`agentmail/groups.py`): `default_alerts` (`"named"`). |
 | `failover` | `{}` | agent-failover overrides (`agentmail/failover.py`), e.g. `{"enabled": false}`, `pinned`, `switch_back`, `spend_mail`, `spend_step`. |
 | `memwatch` | `{}` | agent-memwatch overrides (`agentmail/memwatch.py`). |
-| `mailbox` | `{}` | Where agent mail to the owner goes, and fast mode (`agentmail/outbound.py` `MAILBOX_DEFAULTS`): `owner_delivery` (`"gmail"`; `"local"` keeps mail to the owner alone for the Mail tab), `nudge_minutes` (`null`), `gmail_alerts` (`[]`), `fast_minutes` (`5`). See [kept off Gmail](#mail-to-the-owner-kept-off-gmail) and [Fast mode](#fast-mode). Without Gmail all but `fast_minutes` take no effect. |
+| `mailbox` | `{}` | Where agent mail to the owner goes, and fast mode (`agentmail/outbound.py` `MAILBOX_DEFAULTS`): `owner_delivery` (`"gmail"`; `"local"` keeps mail to the owner alone for the Mail tab), `nudge_minutes` (`null`), `gmail_alerts` (`[]`), `fast_minutes` (`5`), `remote_names_seconds` (`5`), `remote_names_retry_seconds` (`30`), `remote_names_timeout` (`1`; [sender names](#the-mail-tabs-mailbox)). See [kept off Gmail](#mail-to-the-owner-kept-off-gmail) and [Fast mode](#fast-mode). Without Gmail `owner_delivery`, `nudge_minutes` and `gmail_alerts` take no effect. |
 | `agent_memory_max` | `"32G"` | Per-agent MemoryMax; `"off"` for none. |
 | `agent_swap_max` | `"2G"` | Per-agent MemorySwapMax; `"off"` for none. |
 | `collaborators` | `{}` | Gmail only: `{address: {"name", "owner"}}` of collaborators' agents; `share_data_with` lists the rest of that collaborator's team (their own address, say), so mail to them is reviewed as collaborator mail. |
@@ -1729,13 +1770,13 @@ start, so restart them after a change; `agent-failover` reads it on each check.
 | `~/.local/state/agent-mail/messages/` | The message store: every agent mail, mailroom alert and Mail-tab reply with files, by sha256. |
 | `~/.local/state/agent-mail/security-alerts.jsonl` | Without Gmail: one line per [security alert](#security-alerts-without-gmail) kept, which the board turns into Mac notifications; mode 600, append-only. |
 | `~/.local/state/agent-mail/files/` | Files of Mail-tab replies (`i<id>/`) and of `--input-json` messages (`m<seconds>-<random>/`), where the agent opens them. |
-| `~/.local/state/agent-mail/groups/`, `group-flags/` | Group records, unread posts, delivery log; notice flags for the hook. |
+| `~/.local/state/agent-mail/groups/`, `group-flags/` | Group records, unread posts, the session behind each member's name, delivery log; notice flags for the hook. |
 | `~/.local/state/agent-mail/keys.lock` | The keys lock: held by whatever types or presses keys in an agent's pane. |
 | `~/.local/state/agent-mail/fast-tested.json`, `fast-trial/` | Versions `agent-mail fast-trial` passed; the trial's isolated configs and the screens of a failed trial. |
 | `~/.local/state/agent-mail/orchestrator-runs.jsonl` | One line per orchestrator run. |
 | `~/.local/state/agent-mail/{usage-cache,failover,memwatch}.json` | Optional services' state. |
 | `~/.local/state/agent-status/events.jsonl` | The status log (`AGENT_STATUS_DIR`). |
-| `~/.local/state/agent-spawn/`, `agent-send/`, `agent-switch/` | Briefs, resume logs, handoff records (mode 700). |
+| `~/.local/state/agent-spawn/`, `agent-send/`, `agent-switch/` | Briefs, resume logs, handoff records and `successions.jsonl` (mode 700). |
 
 ## Manual install
 

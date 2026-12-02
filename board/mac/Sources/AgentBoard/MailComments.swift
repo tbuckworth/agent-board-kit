@@ -66,8 +66,8 @@ enum MailComments {
         String(decoding: try! JSONEncoder().encode(s), as: UTF8.self)
     }
 
-    /// The most characters a quote holds, made plain: what fits whole, with its comment field, in the room the reply
-    /// box gives its answers and quotes at its narrowest (about 900 characters of prose; --selftest-mail checks it).
+    /// The most characters a quote holds, made plain: what fits whole, with its comment field, in the most room the
+    /// reply box gives its answers and quotes (ComposeBox.mostEntries) at its narrowest (--selftest-mail checks it).
     static let maxQuote = 800
 
     /// A comment the script posted ({message, at, quote}): one of `mail`, the agents' mails of the thread shown, the
@@ -105,7 +105,7 @@ enum MailComments {
     /// the web view draws no font under MailWeb.minimumFontSize. What those let through, these checks are for: text
     /// near its ground's colour, sizes nested small in relative units, long <pre> lines, HTML attributes such as
     /// color=, bgcolor= and width=. For whatever else hides text, the guard is the reply box, which shows every quote
-    /// whole, left to right, and holds Send until it has all been scrolled through (ComposeBox). Its own elements are
+    /// whole, left to right (ComposeBox). Its own elements are
     /// known by data- attributes, which mail cannot carry (the mailroom keeps no data- attribute but its own
     /// data-widget), so a mail cannot borrow their look.
     static let script = #"""

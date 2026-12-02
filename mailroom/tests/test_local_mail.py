@@ -111,7 +111,8 @@ class Keeping(Local):
             with self.subTest(box=box), self.assertRaisesRegex(ValueError, said):
                 outbound.mailbox_settings(dict(CFG, mailbox=box))
         self.assertEqual(outbound.mailbox_settings(CFG),
-                         {"owner_delivery": "gmail", "nudge_minutes": None, "gmail_alerts": [], "fast_minutes": 5})
+                         {"owner_delivery": "gmail", "nudge_minutes": None, "gmail_alerts": [], "fast_minutes": 5,
+                          "remote_names_seconds": 5, "remote_names_retry_seconds": 30, "remote_names_timeout": 1})
 
     def test_agent_mail_sent_says_which_mail_is_in_the_mail_tab(self):
         self.agent_mail(subject="Kept")
@@ -524,13 +525,29 @@ class Readers(Local):
         self.assertEqual(out, ["backfill: 0 kept, 0 failed"])
         self.fake.get_raw.assert_not_called()
 
-    def test_owner_threads_holds_only_gmail_threads(self):
+    def test_owner_threads_holds_the_owner_s_threads_wherever_their_mail_is_kept(self):
         kept = self.agent_mail()
         through = self.agent_mail(to="sam@example.com", cc=OWNER)
         self.tab_reply(kept["thread_id"], "Fine.")
-        self.assertEqual(self.st.owner_threads([OWNER], 0, 3e9), [])                 # Sam's has the owner in Cc only
+        self.assertEqual(self.st.owner_threads([OWNER], 0, 3e9), [kept["thread_id"]])   # Sam's: the owner in Cc only
         self.st.record_inbound(gmail_id="in1", thread_id=through["thread_id"], from_addr=OWNER, action="delivered")
-        self.assertEqual(self.st.owner_threads([OWNER], 0, 3e9), [through["thread_id"]])
+        self.assertEqual(self.st.owner_threads([OWNER], 0, 3e9), sorted([kept["thread_id"], through["thread_id"]]))
+        self.assertEqual(self.st.owner_threads([OWNER], 0, 1), [])
+
+    def test_thread_mail_asks_gmail_only_for_a_thread_it_holds_mail_of(self):
+        asked = []
+
+        def from_gmail(thread_id):
+            asked.append(thread_id)
+            return ["from Gmail"]
+        kept = self.agent_mail(text="Kept here.")
+        reply = self.tab_reply(kept["thread_id"], "Thanks.")
+        through, here, replies = self.st.thread_mail(kept["thread_id"], from_gmail)
+        self.assertEqual((through, asked), ([], []))
+        self.assertEqual(([r["id"] for r in here], [r["id"] for r in replies]), ([kept["id"]], [reply["id"]]))
+        sent = self.agent_mail(to="sam@example.com", cc=OWNER)
+        through, here, replies = self.st.thread_mail(sent["thread_id"], from_gmail)
+        self.assertEqual((through, here, replies, asked), (["from Gmail"], [], [], [sent["thread_id"]]))
 
     def test_a_held_tab_reply_s_notice_points_at_the_mail_tab_not_gmail(self):
         first = self.agent_mail()

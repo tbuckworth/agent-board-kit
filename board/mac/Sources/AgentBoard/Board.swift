@@ -79,12 +79,30 @@ struct Layout: Codable, Equatable {
         try JSONEncoder().encode(self).write(to: file, options: .atomic)
     }
 
-    mutating func remove(_ id: String) {
-        order.removeAll { $0 == id }
+    /// Change every list of tiles: Ungrouped's order, and each group's and sub-group's members.
+    private mutating func eachList(_ change: (inout [String]) -> Void) {
+        change(&order)
         for i in groups.indices {
-            groups[i].members.removeAll { $0 == id }
-            for j in groups[i].subgroups.indices { groups[i].subgroups[j].members.removeAll { $0 == id } }
+            change(&groups[i].members)
+            for j in groups[i].subgroups.indices { change(&groups[i].subgroups[j].members) }
         }
+    }
+
+    mutating func remove(_ id: String) {
+        eachList { $0.removeAll { $0 == id } }
+    }
+
+    /// A tile carrying on earlier sessions (`earlier`, the nearest first: a handoff between Claude Code and Codex
+    /// starts a new session) takes the place of the nearest one the layout holds, in its group, sub-group or
+    /// Ungrouped's order, unless a group holds the tile already; the earlier sessions then leave the layout.
+    mutating func carryOn(_ id: String, from earlier: [String]) {
+        let held = earlier.filter { order.contains($0) || group(of: $0) != nil }
+        guard let nearest = held.first else { return }
+        if group(of: id) == nil {
+            order.removeAll { $0 == id }
+            eachList { tiles in tiles = tiles.map { $0 == nearest ? id : $0 } }
+        }
+        held.forEach { remove($0) }
     }
 
     /// The innermost group (or sub-group) holding a tile.
@@ -331,6 +349,7 @@ final class BoardModel: ObservableObject {
         if let m = snap.metrics { meters.metrics = m }
         if let u = snap.usage { setUsage(u) }
         var l = layout
+        for a in snap.agents { l.carryOn(a.id, from: a.previous ?? []) }
         for a in snap.agents where a.agentState != .offline && !l.order.contains(a.id) && l.group(of: a.id) == nil {
             l.order.append(a.id)
         }

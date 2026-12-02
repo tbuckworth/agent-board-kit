@@ -27,8 +27,10 @@ reviews   one row per pre-send review decision (agentmail/review.py); verdict is
           override, error, withdrawn, expired or dropped; sent_message_id is set once that mail went out
 """
 import contextlib
+import json
 import os
 import sqlite3
+import sys
 import time
 from typing import Optional
 
@@ -204,6 +206,34 @@ class Store:
     def set_meta(self, key, value):
         self.con.execute("insert or replace into meta(key, value) values(?,?)", (key, str(value)))
 
+    def claim_refresh(self, key: str, fingerprint: str, now: float, seconds: float) -> Optional[str]:
+        """Claim a stale cached observation in meta for seconds, or None if fresh/already claimed. The returned
+        token lets finish_name_refresh settle only this claim. Uses one atomic compare-and-set and starts no
+        transaction; a caller already inside a transaction retains it during subsequent I/O. Works across connections."""
+        previous = self.get_meta(key)
+        if previous:
+            state = json.loads(previous)
+            if state["fingerprint"] == fingerprint and state["next"] > now:
+                return None
+        token = json.dumps({"fingerprint": fingerprint, "next": now + seconds})
+        changed = self.con.execute(
+            "insert into meta(key, value) values(?, ?) on conflict(key) do update set value=excluded.value "
+            "where meta.value is ?", (key, token, previous)).rowcount
+        return token if changed else None
+
+    def finish_name_refresh(self, key: str, token: str, next_at: float, *, names: dict) -> bool:
+        """Atomically remember this claim's names and next refresh time. A superseded token writes neither.
+        Joins an existing transaction, otherwise opens one only for these writes, after the caller's I/O."""
+        if not self.con.in_transaction:
+            with self.transaction():
+                return self.finish_name_refresh(key, token, next_at, names=names)
+        state = dict(json.loads(token), next=next_at)
+        changed = self.con.execute("update meta set value=? where key=? and value=?",
+                                   (json.dumps(state), key, token)).rowcount
+        if changed:
+            self.update_session_names(names)
+        return bool(changed)
+
     def is_alert_thread(self, thread_id):
         return self.con.execute("select 1 from meta where key like 'alert:%:thread_id' and value=? limit 1",
                                 (thread_id,)).fetchone() is not None
@@ -216,7 +246,7 @@ class Store:
                              (origin_host, cli, session_id)).fetchone()
         if r:
             if name and name != r["session_name"]:
-                self.con.execute("update sessions set session_name=? where tag=?", (name, r["tag"]))
+                self.update_session_names({(origin_host, cli, session_id): name})
                 r = self.session_by_tag(r["tag"])
             return r
         for _ in range(5):
@@ -229,6 +259,18 @@ class Store:
             except sqlite3.IntegrityError:
                 continue
         raise RuntimeError("could not allocate a unique tag")
+
+    def update_session_names(self, names: dict[tuple[str, str, str], str]) -> None:
+        """Remember nonempty names by exact (origin host, CLI, session id), for existing sessions only. Changes no
+        routing identity or sent message; an absent name leaves the last observation in place."""
+        before = self.con.total_changes
+        self.con.executemany(
+            "update sessions set session_name=? where origin_host=? and cli=? and session_id=? "
+            "and coalesce(session_name, '')<>?",
+            [(name, host, cli, sid, name) for (host, cli, sid), name in names.items() if name])
+        changed = self.con.total_changes - before
+        if changed:
+            print("Mail sender names: updated %d session labels" % changed, file=sys.stderr)
 
     def rehome(self, old_cli, old_sid, new_cli, new_sid, name="", cwd="", *, origin_host):
         """An agent carried on in a new session (agent-switch between Claude Code and Codex): the old session's
@@ -522,22 +564,17 @@ class Store:
         return self.con.execute("select count(*) from sent where tag=? and sent_at>?",
                                 (tag, int(since_ts))).fetchone()[0]
 
-    def gmail_ids_by_message_id(self):
-        """{Message-ID: Gmail id} of every sent mail."""
-        return dict(self.con.execute("select message_id, gmail_id from sent where message_id is not null"))
-
     def owner_threads(self, addresses, since_ts, until_ts):
-        """Gmail threads with agent mail to one of addresses (lower case) through Gmail, or mail from one in Gmail, in
-        [since_ts, until_ts): mail kept for the Mail tab alone, and replies written there, are in no Gmail thread."""
+        """Threads with agent mail to one of addresses (lower case), or mail from one, in [since_ts, until_ts):
+        through Gmail, kept for the Mail tab alone, or written there."""
         to = " or ".join(["lower(to_addr) like ?"] * len(addresses))
         frm = ",".join("?" * len(addresses))
         likes = ["%%%s%%" % a for a in addresses]
         rows = self.con.execute(
-            "select thread_id from sent where thread_id is not null and gmail_id is not null and sent_at>=? "
-            "and sent_at<? and (%s) union select thread_id from inbound where thread_id is not null "
-            "and gmail_id not like ? and received_at>=? and received_at<? and lower(from_addr) in (%s)" % (to, frm),
-            [int(since_ts), int(until_ts)] + likes + [routing.LOCAL_PREFIX + "%", int(since_ts), int(until_ts)]
-            + list(addresses)).fetchall()
+            "select thread_id from sent where thread_id is not null and sent_at>=? and sent_at<? and (%s) "
+            "union select thread_id from inbound where thread_id is not null and received_at>=? and received_at<? "
+            "and lower(from_addr) in (%s)" % (to, frm),
+            [int(since_ts), int(until_ts)] + likes + [int(since_ts), int(until_ts)] + list(addresses)).fetchall()
         return sorted(r[0] for r in rows)
 
     # proxy_requests
@@ -591,11 +628,6 @@ class Store:
         return self.con.execute("update inbound set action='pending' where id=? and action='local'",
                                 (inbound_id,)).rowcount == 1
 
-    def kept_sent(self, thread_id):
-        """The agent mail in thread thread_id kept for the Mail tab alone (no Gmail id), oldest first."""
-        return self.con.execute("select * from sent where thread_id=? and gmail_id is null order by id",
-                                (thread_id,)).fetchall()
-
     def thread_in_gmail(self, thread_id):
         """Whether Gmail holds any of thread thread_id's mail: agent mail sent through it, or inbound mail but a reply
         written in the Mail tab."""
@@ -604,10 +636,16 @@ class Store:
             "select 1 from inbound where thread_id=? and gmail_id not like ? limit 1",
             (thread_id, thread_id, routing.LOCAL_PREFIX + "%")).fetchone() is not None
 
-    def local_replies(self, thread_id):
-        """The replies written in the Mail tab in thread thread_id, oldest first."""
-        return self.con.execute("select * from inbound where thread_id=? and gmail_id like ? order by id",
-                                (thread_id, routing.LOCAL_PREFIX + "%")).fetchall()
+    def thread_mail(self, thread_id, from_gmail):
+        """Thread thread_id's mail wherever it is kept, for each reader to put in its own shape and in time order:
+        (from_gmail(thread_id), or [] when Gmail holds none of it; the agent mail kept for the Mail tab alone, sent
+        rows with no Gmail id; the replies written there, inbound rows), the rows oldest first."""
+        through = from_gmail(thread_id) if self.thread_in_gmail(thread_id) else []
+        kept = self.con.execute("select * from sent where thread_id=? and gmail_id is null order by id",
+                                (thread_id,)).fetchall()
+        replies = self.con.execute("select * from inbound where thread_id=? and gmail_id like ? order by id",
+                                   (thread_id, routing.LOCAL_PREFIX + "%")).fetchall()
+        return through, kept, replies
 
     def update_inbound(self, inbound_id, **f):
         sets = ", ".join("%s=?" % k for k in f)

@@ -113,14 +113,40 @@ def claude_home(config_dir):
 
 def transcripts(home, sid):
     """Session sid's transcripts under one Claude home (projects/<folder>/<sid>.jsonl), newest first."""
-    return sorted(Path(home).glob("projects/*/%s.jsonl" % sid), key=lambda p: p.stat().st_mtime, reverse=True)
+    return transcripts_by_id(Path(home), {sid}).get(sid, [])
+
+
+def transcripts_by_id(home: Path, ids: set[str]) -> dict[str, list[Path]]:
+    """Transcript paths for exact ids under one Claude home, newest first per id; missing ids are omitted. Reads
+    directory entries and file modification times, not contents. Raises OSError if a listed file cannot be statted."""
+    if not ids:
+        return {}
+    # A single id keeps its direct glob; a batch enumerates each project directory once for all exited senders.
+    pattern = "projects/*/%s.jsonl" % next(iter(ids)) if len(ids) == 1 else "projects/*/*.jsonl"
+    found = {}
+    for p in home.glob(pattern):
+        if p.stem in ids:
+            found.setdefault(p.stem, []).append(p)
+    return {sid: sorted(paths, key=lambda p: p.stat().st_mtime, reverse=True) for sid, paths in found.items()}
 
 
 def transcript_copies(sid):
     """The session's transcript under each login, newest first: [(mtime, account, config_dir, path)]. A move leaves
     a copy on every login the session ran on; only the newest holds the whole conversation."""
-    found = [(p.stat().st_mtime, acct, cdir, p) for acct, home, cdir in claude_homes() for p in transcripts(home, sid)]
-    return sorted(found, key=lambda c: c[0], reverse=True)
+    return transcript_copies_by_id({sid}).get(sid, [])
+
+
+def transcript_copies_by_id(ids: set[str]) -> dict[str, list]:
+    """Transcript copies for exact ids across configured Claude logins, newest first per id (transcript_copies'
+    rows). Reads login configuration, directory entries and modification times; missing ids are omitted and file
+    access errors propagate."""
+    if not ids:
+        return {}
+    found = {}
+    for acct, home, cdir in claude_homes():
+        for sid, paths in transcripts_by_id(home, ids).items():
+            found.setdefault(sid, []).extend((p.stat().st_mtime, acct, cdir, p) for p in paths)
+    return {sid: sorted(copies, key=lambda c: c[0], reverse=True) for sid, copies in found.items()}
 
 
 def claude_sessions():
@@ -187,6 +213,73 @@ def codex_names():
     if len(named) < len(rows):
         print("%s: skipped %d line(s) with no thread id" % (idx, len(rows) - len(named)), file=sys.stderr)
     return {d["id"]: d.get("thread_name") or "" for d in named}
+
+
+def session_names(identities: set[tuple[str, str]]) -> dict[tuple[str, str], str]:
+    """Native names of exact (CLI, session id) identities on this machine, without name matching or automatic
+    titles. Read each CLI's registry once, including Codex's exited/archived names; an exited Claude's latest
+    transcript keeps its custom-title/agent-name records after its registry entry is removed. Missing/empty names
+    are omitted so a caller can retain its last observation. Raises on unreadable metadata."""
+    names = {}
+    claude_ids = {sid for cli, sid in identities if cli == "claude"}
+    if claude_ids:
+        sessions = claude_sessions()
+        exited = set()
+        for sid in claude_ids:
+            sess, code, _ = by_id(sessions, sid)
+            if code == 3:
+                raise ValueError("ambiguous native session identity: claude %s" % sid)
+            if code == 0 and sess["live"] and sess["name"]:
+                names[("claude", sid)] = sess["name"]
+            else:
+                if sess and sess["name"]:
+                    names[("claude", sid)] = sess["name"]
+                # Only an exact UUID can name a transcript; never interpolate arbitrary store text into a glob.
+                if len(sid) == 36 and all(c in "0123456789abcdef-" for c in sid):
+                    exited.add(sid)
+        for sid, copies in transcript_copies_by_id(exited).items():
+            name = claude_transcript_name(copies[0][3], sid)
+            if name:
+                names[("claude", sid)] = name
+    codex_ids = {sid for cli, sid in identities if cli == "codex"}
+    if codex_ids:
+        names.update({("codex", sid): name for sid, name in codex_names().items() if sid in codex_ids and name})
+    return names
+
+
+def claude_transcript_name(path: Path, sid: str) -> str:
+    """Read the last native rename for sid from its transcript, or "" if none is recorded. Raises on unreadable
+    files or completed corrupt rename records; an unfinished final rename is reported on stderr and skipped."""
+    # An exited Claude normally appends its name records near the end. Reading backwards avoids parsing old
+    # conversations in full while opening Mail.
+    with open(path, "rb") as fh:
+        position = fh.seek(0, os.SEEK_END)
+        if position:
+            fh.seek(position - 1)
+        terminated = fh.read(1) == b"\n"
+        final_line = True
+        tail = b""
+        while position:
+            start = max(0, position - 65536)
+            fh.seek(start)
+            lines = (fh.read(position - start) + tail).split(b"\n")
+            position, tail = start, lines[0]
+            for line in reversed(lines[1:] if start else lines):
+                is_final, final_line = final_line, False
+                if b'"custom-title"' not in line and b'"agent-name"' not in line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError as e:
+                    if is_final and not terminated:  # a native writer may still be completing its last line
+                        print("%s: skipped incomplete rename record" % path, file=sys.stderr)
+                        continue
+                    raise ValueError("%s: corrupt rename record: %s" % (path, e)) from e
+                if isinstance(row, dict) and row.get("sessionId") == sid:
+                    key = {"custom-title": "customTitle", "agent-name": "agentName"}.get(row.get("type"))
+                    if key and isinstance(row.get(key), str) and row[key]:
+                        return row[key]
+    return ""
 
 
 def codex_lock_holders(lock_dir, proc="/proc"):

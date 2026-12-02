@@ -76,6 +76,35 @@ def placed(history, layout):
             for sid, h in history.items() if h["group"] in subs}
 
 
+def earlier_sessions(handoffs):
+    """{session id: [the sessions it carried on, the nearest first]} from agent-switch's handoff records, oldest first
+    ({"from": {"cli", "id"}, "to": {"cli", "id"}, ...}: sources.HANDOFFS). A handoff between Claude Code and Codex
+    starts a new session, which the Mac puts in the place of the earlier one in its group (Layout.carryOn). A record
+    repeated counts once. Raises ValueError for a record without two different session ids, a session that carried on
+    two, or a loop."""
+    before = {}
+    for h in handoffs:
+        try:
+            old, new = h["from"]["id"], h["to"]["id"]
+        except (KeyError, TypeError):
+            raise ValueError("a handoff record needs from.id and to.id: %r" % (h,)) from None
+        if not all(isinstance(s, str) and ID_RE.match(s) for s in (old, new)) or old == new:
+            raise ValueError("a handoff record needs two different session ids: %r" % (h,))
+        if before.get(new, old) != old:
+            raise ValueError("session %s carried on two sessions, %s and %s" % (new, before[new], old))
+        before[new] = old
+    out = {}
+    for new in before:
+        chain, sid = [], new
+        while sid in before:
+            sid = before[sid]
+            if sid == new or sid in chain:
+                raise ValueError("the handoffs loop through session %s" % sid)
+            chain.append(sid)
+        out[new] = chain
+    return out
+
+
 def stored():
     """The saved layout, {"updated", "groups"}; {} before the Mac has sent one. A file that exists but does not hold
     a layout raises (ValueError, or read_json's OSError), rather than being taken for an empty one."""

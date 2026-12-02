@@ -86,8 +86,8 @@ A chat is named by its 22-character id, agents by their session ids on the board
   {"action": "chat_hide", "group": G, "hidden": B}           hide it on the board, or show it again
 
 The Mail tab: mail between the owner and the agents, kept by the mailroom (agentboard/mailbox.py, over its
-`agent-mail mailbox`, whose answers these return as they are). A thread is named by its id, a message by its key
-(s<id> an agent's mail, i<id> the owner's own):
+`agent-mail mailbox`). The forward and plan actions read local sources; the other actions pass on the mailroom's
+answers. A thread is named by its id, a message by its key (s<id> an agent's mail, i<id> the owner's own):
 
   {"action": "mail_list", "box": BOX?, "query": Q?, "limit": N?, "sessions": B?}
                                                             threads in BOX (mailbox.BOXES, default inbox), newest
@@ -99,6 +99,8 @@ The Mail tab: mail between the owner and the agents, kept by the mailroom (agent
                                                             "shade" (mailbox.add_groups), or "groups_error"
   {"action": "mail_show", "thread": T}                       one thread, with its messages and the whole thread as
                                                             one sanitized HTML page
+  {"action": "mail_plan", "thread": T, "key": K}             that exact agent message's sender's latest recorded
+                                                            checklist; unavailable without a local session identity
   {"action": "mail_mark", "threads": [T, ...], "op": OP, "upto": ID?, "until": TS?}
                                                             read, unread, archive, inbox (out of archive or snooze)
                                                             or snooze until TS; read, archive and snooze name the
@@ -237,8 +239,8 @@ import subprocess
 import time
 import unicodedata
 
-from . import (chats, collect, config, gmailstate, mailbox, maildrafts, mailforward, mailwebstate, relaunch, sent,
-               sources, speech, subchats, voicedesk)
+from . import (chats, collect, config, gmailstate, mailbox, maildrafts, mailforward, mailplans, mailwebstate, relaunch,
+               sent, sources, speech, subchats, voicedesk)
 
 LOGIN = r"[A-Za-z0-9_-]{1,32}"                              # a Claude login's name
 WORD = r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}"
@@ -607,6 +609,20 @@ def mail_show_action(req, run=sources.run):
     if not thread:
         return {"ok": False, "error": "thread must be a thread id"}
     return dict(mailbox.show(thread, run), ok=True)
+
+
+def mail_plan_action(req, mail_store=None, now=None, run=None):
+    """Return {ok, thread, key, plan} for req's exact agent message, or {ok: false, error} for invalid input.
+    mail_store/now override the read-only routing store and epoch clock; run is the phone action interface's unused
+    command runner. Reads plan sources and updates mailplans' private cache; sends nothing. Source errors appear
+    as an unavailable plan; unexpected programming errors propagate.
+    """
+    thread, key = _matching(req.get("thread"), mailbox.THREAD_RE), req.get("key")
+    if not thread or not _matching(key, mailbox.MESSAGE_RE) or not key.startswith("s"):
+        return {"ok": False, "error": "thread must be a thread id and key an agent message key"}
+    plan = mailplans.for_message(mail_store or sources.MailStore(sources.MAIL_DB), thread, int(key[1:]),
+                                 time.time() if now is None else now)
+    return {"ok": True, "thread": thread, "key": key, "plan": plan}
 
 
 @_answering(sources.CommandError)
@@ -1688,6 +1704,7 @@ ACTIONS = {
     "chat_hide": Action(chat_hide_action, NOTHING, None),
     "mail_list": Action(mail_list_action, NOTHING, None),
     "mail_show": Action(mail_show_action, NOTHING, None),
+    "mail_plan": Action(mail_plan_action, NOTHING, None),
     "mail_mark": Action(mail_mark_action, NOTHING, None),
     "mail_reply": Action(mail_reply_action, NOTHING, None),
     "mail_fast": Action(mail_fast_action, NOTHING, None),
